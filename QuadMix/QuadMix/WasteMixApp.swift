@@ -9,6 +9,10 @@ class WasteMixAppDelegate: NSObject, UIApplicationDelegate {
     /// reliably (vs. naively trusting "first scene to connect", which got
     /// confused by state-restoration scenes).
     static weak var mixerSceneSession: UISceneSession?
+    /// Set by the Advanced Output window so the mixer's button can bring
+    /// that exact window forward instead of guessing from the scene list
+    /// (which also holds an external display's scene when one is attached).
+    static weak var advancedOutputSceneSession: UISceneSession?
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         UserDefaults.standard.set(false, forKey: "NSQuitAlwaysKeepsWindows")
@@ -84,8 +88,11 @@ class WasteMixAppDelegate: NSObject, UIApplicationDelegate {
 }
 
 /// UIViewRepresentable that captures its host window's UISceneSession on
-/// appear so the AppDelegate knows which session belongs to the mixer.
-struct MixerSceneTracker: UIViewRepresentable {
+/// appear so the AppDelegate knows which session belongs to which window.
+struct SceneSessionTracker: UIViewRepresentable {
+    enum Window { case mixer, advancedOutput }
+    let window: Window
+
     func makeUIView(context: Context) -> UIView {
         let v = UIView(frame: .zero)
         v.isHidden = true
@@ -96,8 +103,10 @@ struct MixerSceneTracker: UIViewRepresentable {
         register(from: uiView)
     }
     private func register(from view: UIView) {
-        if let session = view.window?.windowScene?.session {
-            WasteMixAppDelegate.mixerSceneSession = session
+        guard let session = view.window?.windowScene?.session else { return }
+        switch window {
+        case .mixer: WasteMixAppDelegate.mixerSceneSession = session
+        case .advancedOutput: WasteMixAppDelegate.advancedOutputSceneSession = session
         }
     }
 }
@@ -134,7 +143,7 @@ struct WasteMixApp: App {
             )
             // Tracks this scene's session so the AppDelegate can cascade-close
             // auxiliary windows when this one closes.
-            .background(MixerSceneTracker())
+            .background(SceneSessionTracker(window: .mixer))
             .preferredColorScheme(.dark)
             .tint(Color(red: 1.0, green: 0.15, blue: 0.15))
             .onChange(of: scenePhase) { _, newPhase in
@@ -153,6 +162,7 @@ struct WasteMixApp: App {
                 renderEngine: renderEngine
             )
             .modifier(AdvancedOutputPresenceTracker(config: renderEngine.outputConfig))
+            .background(SceneSessionTracker(window: .advancedOutput))
             // Toolbar runs to the top edge; without this the iPad status bar
             // (clock, Wi-Fi, battery) draws over the TFM and NDI controls.
             .statusBarHidden()

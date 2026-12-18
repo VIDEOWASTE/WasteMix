@@ -234,11 +234,16 @@ struct MixerView: View {
     // MARK: - Top Bar
 
     private func openAdvancedOutput() {
-        // Only allow one Advanced Output window — focus existing or open new
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        // The first scene is the mixer. Any additional scene is the advanced output.
-        if scenes.count > 1, let existing = scenes.dropFirst().first {
-            existing.windows.first?.makeKeyAndVisible()
+        // Only allow one Advanced Output window — bring the existing one
+        // forward or open a new one. Look it up by its tracked session, not
+        // by counting scenes: an external display adds its own (non-
+        // interactive) scene, and `connectedScenes` has no order, so
+        // "anything past the first scene is Advanced Output" swallowed the
+        // tap whenever a display was plugged in.
+        let app = UIApplication.shared
+        if let session = WasteMixAppDelegate.advancedOutputSceneSession,
+           app.openSessions.contains(session) {
+            app.activateSceneSession(for: UISceneSessionActivationRequest(session: session))
             return
         }
         openWindow(id: "advancedOutput")

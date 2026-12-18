@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Fixed
+- **Advanced Output with an external display** — tapping Advanced Output did nothing while an HDMI/USB-C display was connected (iPadOS adds a scene for the display, which the button mistook for an already-open Advanced Output window). The window is now tracked by its own scene session and brought forward or opened correctly.
+
 ---
 
 ## [1.0.0] — 2026-09-28
