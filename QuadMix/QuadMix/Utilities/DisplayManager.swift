@@ -6,7 +6,7 @@ import CoreGraphics
 /// and UIScreen on iPad.
 @Observable
 final class DisplayManager {
-    struct ConnectedDisplay: Identifiable {
+    struct ConnectedDisplay: Identifiable, Equatable {
         let id: UInt32       // CGDirectDisplayID or screen index
         let name: String
         let width: Int
@@ -93,8 +93,9 @@ final class DisplayManager {
             }
         }
 
-        allDisplays = all
-        externalDisplays = external
+        // Only publish real changes; assigning redraws every observing view.
+        if allDisplays != all { allDisplays = all }
+        if externalDisplays != external { externalDisplays = external }
     }
     #endif
 
@@ -119,7 +120,8 @@ final class DisplayManager {
             }
         }
 
-        allDisplays = all
-        externalDisplays = external
+        // Only publish real changes; assigning redraws every observing view.
+        if allDisplays != all { allDisplays = all }
+        if externalDisplays != external { externalDisplays = external }
     }
 }

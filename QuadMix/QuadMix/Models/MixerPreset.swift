@@ -92,9 +92,11 @@ final class PresetManager {
         persist()
     }
 
-    func delete(at index: Int) {
-        guard index < presets.count else { return }
-        presets.remove(at: index)
+    func delete(at offsets: IndexSet) {
+        // Highest first, so removing one doesn't shift the ones still to go.
+        for index in offsets.sorted(by: >) where index < presets.count {
+            presets.remove(at: index)
+        }
         persist()
     }
 
@@ -130,6 +132,10 @@ final class PresetManager {
     func apply(_ preset: MixerPreset, to mixerState: MixerState) {
         for (i, cp) in preset.channels.enumerated() where i < mixerState.channels.count {
             let ch = mixerState.channels[i]
+            // Stop any running transition, or it would overwrite the level
+            // we're about to restore. TransitionEngine drops it next frame.
+            ch.isTransitioning = false
+            ch.transitionProgress = 0
             ch.faderLevel = cp.faderLevel
             ch.blendMode = cp.blendMode
             ch.colorCorrection = cp.colorCorrection
@@ -147,17 +153,44 @@ final class PresetManager {
             ch.fitMode = cp.fitMode
         }
         mixerState.globalColorCorrection = preset.globalColorCorrection
+        // Put the crossfader handle where it was saved. The fader levels above
+        // already include its effect; with the handle left elsewhere, touching
+        // it made the levels jump.
+        mixerState.crossfaderPos = max(0, min(1, preset.crossfaderPosition))
+        // The levels RECALL would restore belong to the look just replaced.
+        mixerState.preFadeLevels = nil
+        mixerState.isBlackedOut = false
     }
 
     private func persist() {
-        if let data = try? JSONEncoder().encode(presets) {
-            try? data.write(to: savePath)
+        do {
+            // Atomic: a crash or full disk mid-write can't leave half a file.
+            try JSONEncoder().encode(presets).write(to: savePath, options: .atomic)
+        } catch {
+            NSLog("[PresetManager] save failed: %@", error.localizedDescription)
+        }
+    }
+
+    /// Decodes one preset, or nil if that preset can't be read, so a single
+    /// bad entry doesn't take the rest of the list with it.
+    private struct Lossy: Decodable {
+        let preset: MixerPreset?
+        init(from decoder: Decoder) throws {
+            preset = try? MixerPreset(from: decoder)
         }
     }
 
     private func load() {
-        guard let data = try? Data(contentsOf: savePath),
-              let loaded = try? JSONDecoder().decode([MixerPreset].self, from: data) else { return }
-        presets = loaded
+        guard let data = try? Data(contentsOf: savePath) else { return }
+        let entries = try? JSONDecoder().decode([Lossy].self, from: data)
+        presets = entries?.compactMap(\.preset) ?? []
+        if entries == nil || presets.count != entries?.count {
+            // The next save rewrites the file, so keep the original aside
+            // rather than losing what we couldn't read.
+            let backup = savePath.deletingPathExtension()
+                .appendingPathExtension("unreadable-\(Int(Date().timeIntervalSince1970)).json")
+            try? data.write(to: backup, options: .atomic)
+            NSLog("[PresetManager] some presets couldn't be read; original kept at %@", backup.lastPathComponent)
+        }
     }
 }

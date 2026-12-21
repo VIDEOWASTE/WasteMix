@@ -88,7 +88,7 @@ struct LFOSettings: Codable {
 
     /// Compute LFO value for a given time.
     /// Uses Double precision internally to avoid float32 precision loss at high uptimes.
-    func compute(time: Float, bpm: Float) -> Float {
+    func compute(time: Double, bpm: Float) -> Float {
         let freq: Double
         if useBPM && bpm > 0 {
             freq = Double(bpm) / 60.0 * Double(bpmDivision)
@@ -97,7 +97,7 @@ struct LFOSettings: Codable {
         }
 
         // Use Double for the multiply+fmod to keep precision at large time values
-        let phase = Float(fmod(Double(time) * freq, 1.0))
+        let phase = Float(fmod(time * freq, 1.0))
         var raw: Float
 
         switch shape {
@@ -110,7 +110,7 @@ struct LFOSettings: Codable {
         case .sawtooth:
             raw = phase
         case .random:
-            let seed = Float(floor(Double(time) * freq))
+            let seed = Float(floor(time * freq))
             raw = fmodf(sin(seed * 12.9898) * 43758.5453, 1.0)
             if raw < 0 { raw += 1.0 }
         }

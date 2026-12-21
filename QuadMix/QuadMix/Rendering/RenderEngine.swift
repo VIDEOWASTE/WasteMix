@@ -3,6 +3,7 @@ import MetalKit
 import QuartzCore
 import AVFoundation
 import Photos
+import UIKit
 
 /// Weak proxy so CADisplayLink doesn't retain RenderEngine (CADisplayLink
 /// retains its target — without this we'd leak the engine forever).
@@ -37,6 +38,9 @@ final class RenderEngine: NSObject {
     private var displayLink: CADisplayLink?
     private let displayLinkProxy = DisplayLinkProxy()
     private var lastTimestamp: CFTimeInterval = 0
+    /// LFO phase is measured from launch, not from boot, so it stays precise
+    /// on machines that have been up for weeks.
+    private let timeOrigin: CFTimeInterval = CACurrentMediaTime()
 
     init(mixerState: MixerState) {
         self.mixerState = mixerState
@@ -76,22 +80,66 @@ final class RenderEngine: NSObject {
     /// the mic/cam status indicators lit. Reviewers will flag that.
     func pauseForBackground() {
         displayLink?.isPaused = true
+        // iOS suspends us shortly after this, which would leave the movie file
+        // without its index and unplayable. Close it properly instead.
+        recorder.finishForBackground()
         outputRenderer.shutdown()
         // Snapshot user-facing settings so they survive across launches.
         mixerState.savePersistedSettings()
         // Stop camera off the main thread — Apple recommends a session queue
         // and keeping the call on main can produce a 200–500ms hitch.
-        DispatchQueue.global(qos: .userInitiated).async {
-            CameraHub.shared.session.stopRunning()
-        }
+        CameraHub.shared.pauseSession()
     }
 
     func resumeForForeground() {
         displayLink?.isPaused = false
         // Re-attach any inputs the non-multi-cam path may have detached, then
-        // restart. Done off-main to avoid hitching the foreground transition.
-        DispatchQueue.global(qos: .userInitiated).async {
-            CameraHub.shared.reattachAllConsumers()
+        // restart. The hub does this on its own queue.
+        CameraHub.shared.reattachAllConsumers()
+        // iOS pauses players and can stop the mic while we're away.
+        for renderer in channelRenderers {
+            (renderer.frameProvider as? MediaPlayerSource)?.resumeIfNeeded()
+        }
+        audioEngine.recoverIfNeeded()
+    }
+
+    // MARK: - Fade to black
+
+    /// Fade every live channel out, remembering the levels RECALL should
+    /// bring back.
+    func fadeToBlack() {
+        // Already fading: what's gone dark so far keeps its earlier snapshot.
+        let previous = mixerState.isBlackedOut ? mixerState.preFadeLevels : nil
+        mixerState.preFadeLevels = mixerState.channels.enumerated().map { i, ch in
+            // Mid-transition the fader is only part-way, so go by where it's
+            // heading.
+            let level = transitionEngine.activeTransition(for: ch)?.targetLevel ?? ch.faderLevel
+            if level <= 0.001, let previous, i < previous.count { return previous[i] }
+            return level
+        }
+        mixerState.isBlackedOut = true
+        for ch in mixerState.channels where ch.faderLevel > 0.001 || ch.isTransitioning {
+            transitionEngine.triggerTransition(channel: ch, targetLevel: 0)
+        }
+    }
+
+    /// Bring back the levels captured by `fadeToBlack()`.
+    func recallFromBlack() {
+        guard let snapshot = mixerState.preFadeLevels else { return }
+        for (i, level) in snapshot.enumerated() where i < mixerState.channels.count && level > 0.001 {
+            transitionEngine.triggerTransition(channel: mixerState.channels[i], targetLevel: level)
+        }
+        mixerState.preFadeLevels = nil
+        mixerState.isBlackedOut = false
+    }
+
+    /// While blacked out, LFOs and audio react leave the faders alone, or they
+    /// would undo the fade a frame later. Raising any fader by hand ends it.
+    private func updateBlackout() {
+        guard mixerState.isBlackedOut else { return }
+        if !mixerState.channels.contains(where: { $0.isTransitioning }),
+           mixerState.channels.contains(where: { $0.faderLevel > 0.001 }) {
+            mixerState.isBlackedOut = false
         }
     }
 
@@ -116,7 +164,8 @@ final class RenderEngine: NSObject {
         guard inflightSemaphore.wait(timeout: .now() + .milliseconds(20)) == .success else { return }
 
         transitionEngine.update(channels: mixerState.channels, timestamp: now)
-        updateLFOs(time: Float(now))
+        updateBlackout()
+        updateLFOs(time: now - timeOrigin)
         updateAudioReactivity()
 
         guard let commandBuffer = ctx.commandQueue.makeCommandBuffer() else {
@@ -145,15 +194,14 @@ final class RenderEngine: NSObject {
 
                 if channel.faderLevel > 0.001 {
                     // Determine wipe state:
-                    // 1. If an auto-transition wipe is running, use its progress
-                    // 2. If the channel's transition type is a wipe (no auto running),
-                    //    the fader position IS the wipe progress — like a T-bar
+                    // the fader position IS the wipe progress — like a T-bar —
+                    // whether it is moved by hand or by a running transition.
                     let wipeProgress: Float?
                     let wipeDirection: Int?
 
                     if let transition = transitionEngine.activeTransition(for: channel),
                        transition.type.isWipe {
-                        wipeProgress = channel.transitionProgress
+                        wipeProgress = channel.faderLevel
                         wipeDirection = transition.type.wipeDirection
                     } else if channel.transitionConfig.type.isWipe {
                         wipeProgress = channel.faderLevel
@@ -166,7 +214,7 @@ final class RenderEngine: NSObject {
                     activeChannels.append(ChannelCompositeInfo(
                         texture: tex,
                         blendMode: channel.blendMode,
-                        opacity: channel.faderLevel * mixerState.masterLevel,
+                        opacity: (wipeProgress == nil ? channel.faderLevel : 1.0) * mixerState.masterLevel,
                         wipeProgress: wipeProgress,
                         wipeDirection: wipeDirection
                     ))
@@ -201,7 +249,7 @@ final class RenderEngine: NSObject {
 
     // MARK: - LFO
 
-    private func updateLFOs(time: Float) {
+    private func updateLFOs(time: Double) {
         // Master LFO — routed to the master target.
         if mixerState.masterLFO.isActive {
             let v = mixerState.masterLFO.compute(time: time, bpm: mixerState.bpm)
@@ -211,8 +259,10 @@ final class RenderEngine: NSObject {
                 mixerState.masterLevel = v
             case .crossfader:
                 mixerState.masterLevel = 1.0  // not dimming when sweeping crossfader
-                mixerState.crossfaderPos = v
-                mixerState.applyCrossfader()
+                if !mixerState.isBlackedOut {
+                    mixerState.crossfaderPos = v
+                    mixerState.applyCrossfader()
+                }
             }
         } else if mixerState.masterLevel != 1.0 {
             // No master LFO running — clear any residual dim, but only if
@@ -229,7 +279,7 @@ final class RenderEngine: NSObject {
 
             switch channel.lfo.target {
             case .opacity:
-                if !channel.isTransitioning && !channel.audioReact.isActive {
+                if !channel.isTransitioning && !channel.audioReact.isActive && !mixerState.isBlackedOut {
                     channel.faderLevel = value
                 }
             case .fxIntensity:
@@ -254,10 +304,13 @@ final class RenderEngine: NSObject {
         for channel in mixerState.channels {
             let react = channel.audioReact
             guard react.isActive else { continue }
+            // A preset can switch this on without the panel that normally
+            // starts the mic. Only from idle, so a refusal isn't retried.
+            if audioEngine.inputState == .idle { audioEngine.start() }
 
             var rawValue: Float = 0
             var totalWeight: Float = 0
-            for band in 0..<7 {
+            for band in 0..<min(7, react.bandGains.count) {
                 let gain = react.bandGains[band]
                 if gain > 0.001 {
                     rawValue += audioEngine.bandLevel(at: band) * gain
@@ -276,7 +329,7 @@ final class RenderEngine: NSObject {
 
             switch react.target {
             case .opacity:
-                if !channel.isTransitioning { channel.faderLevel = smoothed }
+                if !channel.isTransitioning && !mixerState.isBlackedOut { channel.faderLevel = smoothed }
             case .effectIntensity:
                 channel.effectIntensity = smoothed
             case .none:
@@ -299,16 +352,36 @@ final class ProgramRecorder {
     private(set) var lastSavedURL: URL?
     private(set) var lastError: String?
 
-    private var writer: AVAssetWriter?
-    private var input: AVAssetWriterInput?
-    private var adaptor: AVAssetWriterInputPixelBufferAdaptor?
-    private var startedAt: CFTimeInterval = 0
-    private var outputURL: URL?
+    /// Set when a recording is lost or cut short, for the UI to show.
+    /// Separate from `lastError`, which also covers the harmless case of the
+    /// clip being kept in the Media Center but not copied to Photos.
+    var failureMessage: String?
+
+    /// Everything belonging to one recording. Kept together so finishing one
+    /// file can never touch the state of the next.
+    private final class Session {
+        let writer: AVAssetWriter
+        let input: AVAssetWriterInput
+        let adaptor: AVAssetWriterInputPixelBufferAdaptor
+        let url: URL
+        let startedAt: CFTimeInterval
+        var hasFrames = false
+
+        init(writer: AVAssetWriter, input: AVAssetWriterInput,
+             adaptor: AVAssetWriterInputPixelBufferAdaptor, url: URL, startedAt: CFTimeInterval) {
+            self.writer = writer
+            self.input = input
+            self.adaptor = adaptor
+            self.url = url
+            self.startedAt = startedAt
+        }
+    }
+    private var session: Session?
     private var textureCache: CVMetalTextureCache?
-    /// Frame-pacing: don't append faster than ~30fps even if the display link
-    /// runs at 60. Big files + needless GPU/encoder work otherwise.
+    /// Frame pacing: cap at 60 fps. The threshold sits well under 1/60 so
+    /// ordinary display-link jitter doesn't drop every other frame.
     private var lastFrameTime: CFTimeInterval = 0
-    private let minFrameInterval: CFTimeInterval = 1.0 / 60.0
+    private let minFrameInterval: CFTimeInterval = 1.0 / 90.0
 
     /// Library that owns the on-disk clip collection. The recorder
     /// writes directly into its directory and registers each finished
@@ -330,10 +403,15 @@ final class ProgramRecorder {
     }
 
     func captureFrame(_ texture: MTLTexture, commandBuffer: MTLCommandBuffer) {
-        guard isRecording,
-              let adaptor = adaptor,
-              let pool = adaptor.pixelBufferPool,
-              let input = input, input.isReadyForMoreMediaData,
+        guard isRecording, let session = session else { return }
+        if session.writer.status == .failed {
+            // Disk full, encoder lost, etc. Say so now rather than letting
+            // the REC timer keep counting over a dead file.
+            stop()
+            return
+        }
+        guard let pool = session.adaptor.pixelBufferPool,
+              session.input.isReadyForMoreMediaData,
               let textureCache = textureCache else { return }
 
         let now = CACurrentMediaTime()
@@ -363,7 +441,7 @@ final class ProgramRecorder {
                   destinationOrigin: MTLOrigin())
         blit.endEncoding()
 
-        let pts = CMTime(seconds: now - startedAt, preferredTimescale: 600)
+        let pts = CMTime(seconds: now - session.startedAt, preferredTimescale: 600)
         // Capture pixelBuffer + cvTex via the command buffer's completion so
         // the GPU has finished writing before the encoder reads it. Holding
         // `cv` keeps the CVMetalTexture alive until the GPU is done.
@@ -371,11 +449,13 @@ final class ProgramRecorder {
         commandBuffer.addCompletedHandler { [weak self] _ in
             _ = snapshot.1   // keep alive until GPU completes
             DispatchQueue.main.async {
-                guard let self = self, self.isRecording, let adaptor = self.adaptor else { return }
-                if adaptor.assetWriterInput.isReadyForMoreMediaData {
-                    adaptor.append(snapshot.0, withPresentationTime: pts)
+                // A frame from an earlier recording must not land in this one.
+                guard let self = self, self.isRecording, self.session === session else { return }
+                if session.input.isReadyForMoreMediaData,
+                   session.adaptor.append(snapshot.0, withPresentationTime: pts) {
+                    session.hasFrames = true
                 }
-                self.elapsedSeconds = CACurrentMediaTime() - self.startedAt
+                self.elapsedSeconds = CACurrentMediaTime() - session.startedAt
             }
         }
     }
@@ -423,46 +503,75 @@ final class ProgramRecorder {
                 ]
             )
             guard writer.canAdd(input) else {
-                lastError = "writer can't accept video input"
+                fail("The video encoder isn't available.")
                 return
             }
             writer.add(input)
             guard writer.startWriting() else {
-                lastError = writer.error?.localizedDescription ?? "writer.startWriting failed"
+                fail(writer.error?.localizedDescription ?? "The file couldn't be opened.")
                 return
             }
             writer.startSession(atSourceTime: .zero)
 
-            self.writer = writer
-            self.input = input
-            self.adaptor = adaptor
-            self.outputURL = url
-            self.startedAt = CACurrentMediaTime()
+            self.session = Session(writer: writer, input: input, adaptor: adaptor,
+                                   url: url, startedAt: CACurrentMediaTime())
+            self.lastFrameTime = 0
             self.elapsedSeconds = 0
             self.lastError = nil
             self.isRecording = true
         } catch {
-            lastError = error.localizedDescription
+            fail(error.localizedDescription)
         }
     }
 
-    private func stop() {
-        guard let writer = writer, let input = input, let url = outputURL else {
-            isRecording = false
+    private func fail(_ reason: String) {
+        lastError = reason
+        failureMessage = reason
+    }
+
+    /// Close the current file before iOS suspends the app.
+    func finishForBackground() {
+        guard isRecording else { return }
+        var task = UIBackgroundTaskIdentifier.invalid
+        let end = {
+            guard task != .invalid else { return }
+            UIApplication.shared.endBackgroundTask(task)
+            task = .invalid
+        }
+        task = UIApplication.shared.beginBackgroundTask(withName: "Finish recording", expirationHandler: end)
+        stop(completion: end)
+    }
+
+    private func stop(completion: (() -> Void)? = nil) {
+        isRecording = false
+        guard let finished = session else { completion?(); return }
+        session = nil
+
+        guard finished.writer.status == .writing else {
+            fail(finished.writer.error?.localizedDescription ?? "The recording stopped unexpectedly.")
+            completion?()
             return
         }
-        isRecording = false
-        input.markAsFinished()
-        writer.finishWriting { [weak self] in
-            guard let self = self else { return }
+        guard finished.hasFrames else {
+            // Stopped before a single frame arrived: nothing to keep.
+            finished.writer.cancelWriting()
+            try? FileManager.default.removeItem(at: finished.url)
+            completion?()
+            return
+        }
+
+        finished.input.markAsFinished()
+        finished.writer.finishWriting { [weak self] in
             DispatchQueue.main.async {
-                self.lastSavedURL = url
-                self.clipLibrary?.registerRecording(at: url)
-                self.saveToPhotos(url: url)
-                self.writer = nil
-                self.input = nil
-                self.adaptor = nil
-                self.outputURL = nil
+                defer { completion?() }
+                guard let self = self else { return }
+                guard finished.writer.status == .completed else {
+                    self.fail(finished.writer.error?.localizedDescription ?? "The file couldn't be finished.")
+                    return
+                }
+                self.lastSavedURL = finished.url
+                self.clipLibrary?.registerRecording(at: finished.url)
+                self.saveToPhotos(url: finished.url)
             }
         }
     }

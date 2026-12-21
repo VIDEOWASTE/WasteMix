@@ -241,7 +241,7 @@ struct PresetListView: View {
                         }
                     }
                     .onDelete { indices in
-                        for i in indices { presetManager.delete(at: i) }
+                        presetManager.delete(at: indices)
                     }
                 }
             }

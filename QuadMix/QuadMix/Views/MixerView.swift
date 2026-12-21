@@ -660,15 +660,7 @@ struct MixerView: View {
                             // — fading to black from already-black is a no-op.
                             let canFade = mixerState.channels.contains { $0.faderLevel > 0.001 }
                             Button {
-                                // Snapshot current levels before fading so the
-                                // user can recall them. Skip channels already
-                                // at 0 — recalling a true-zero is pointless.
-                                mixerState.preFadeLevels = mixerState.channels.map { $0.faderLevel }
-                                for ch in mixerState.channels {
-                                    if ch.faderLevel > 0.001 {
-                                        renderEngine.transitionEngine.triggerTransition(channel: ch, targetLevel: 0)
-                                    }
-                                }
+                                renderEngine.fadeToBlack()
                                 Haptics.bump()
                             } label: {
                                 HStack(spacing: 4) {
@@ -689,13 +681,7 @@ struct MixerView: View {
                             // a fade has actually happened.
                             let canRecall = mixerState.preFadeLevels != nil
                             Button {
-                                guard let snap = mixerState.preFadeLevels else { return }
-                                for (i, level) in snap.enumerated() where i < mixerState.channels.count {
-                                    if level > 0.001 {
-                                        renderEngine.transitionEngine.triggerTransition(channel: mixerState.channels[i], targetLevel: level)
-                                    }
-                                }
-                                mixerState.preFadeLevels = nil
+                                renderEngine.recallFromBlack()
                                 Haptics.thud()
                             } label: {
                                 HStack(spacing: 3) {
@@ -1053,10 +1039,10 @@ struct FXParamsPanel: View {
                             .font(.system(size: 11, weight: .black, design: .monospaced))
                             .foregroundColor(.wmSecondary)
                         Spacer()
-                        if channel.rotation != .auto || channel.fitMode != .fit {
+                        if channel.rotation != .auto || channel.fitMode != .fill {
                             Button("Reset") {
                                 channel.rotation = .auto
-                                channel.fitMode = .fit
+                                channel.fitMode = .fill
                             }
                             .font(.system(size: 8, weight: .bold))
                             .foregroundColor(R)
@@ -1303,6 +1289,14 @@ struct ProgramRecordButton: View {
             )
         }
         .buttonStyle(TactileButtonStyle())
+        .alert("Recording problem", isPresented: Binding(
+            get: { recorder.failureMessage != nil },
+            set: { if !$0 { recorder.failureMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(recorder.failureMessage ?? "")
+        }
     }
 
     private func timeString(_ s: Double) -> String {

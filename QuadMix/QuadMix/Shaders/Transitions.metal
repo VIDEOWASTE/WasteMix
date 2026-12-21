@@ -10,52 +10,50 @@ struct VertexOut {
 
 /// Compute wipe mask for a given UV and progress/direction.
 /// Returns 0.0 where the "A" source shows, 1.0 where "B" source shows.
+///
+/// Every pattern reduces to a "reveal order" d in 0..1: B shows wherever
+/// d < progress, so d = 0 is the first pixel revealed and d = 1 the last.
+/// The linear wipes travel the way their arrow icon points.
 inline float wipeMask(float2 uv, float progress, int direction) {
     float edge = 0.015;
-    float mask = 0.0;
+    // Overshoot by the soft edge so 0 is exactly "all A" and 1 exactly "all B".
+    float p = mix(-edge, 1.0 + edge, saturate(progress));
+    float d = 0.0;
 
     if (direction == 0) {
-        // Wipe Left: B reveals from left
-        mask = smoothstep(progress - edge, progress + edge, 1.0 - uv.x);
+        // Wipe Left: edge travels right -> left
+        d = 1.0 - uv.x;
     } else if (direction == 1) {
-        // Wipe Right: B reveals from right
-        mask = smoothstep(progress - edge, progress + edge, uv.x);
+        // Wipe Right: edge travels left -> right
+        d = uv.x;
     } else if (direction == 2) {
-        // Wipe Up: B reveals from top
-        mask = smoothstep(progress - edge, progress + edge, 1.0 - uv.y);
+        // Wipe Up: edge travels bottom -> top
+        d = 1.0 - uv.y;
     } else if (direction == 3) {
-        // Wipe Down: B reveals from bottom
-        mask = smoothstep(progress - edge, progress + edge, uv.y);
+        // Wipe Down: edge travels top -> bottom
+        d = uv.y;
     } else if (direction == 4) {
-        // Diagonal Top-Left
-        float d = (uv.x + uv.y) * 0.5;
-        mask = smoothstep(progress - edge, progress + edge, d);
+        // Diagonal toward the top-left corner
+        d = 1.0 - (uv.x + uv.y) * 0.5;
     } else if (direction == 5) {
-        // Diagonal Top-Right
-        float d = ((1.0 - uv.x) + uv.y) * 0.5;
-        mask = smoothstep(progress - edge, progress + edge, d);
+        // Diagonal toward the top-right corner
+        d = 1.0 - ((1.0 - uv.x) + uv.y) * 0.5;
     } else if (direction == 6) {
-        // Circle / Iris
-        float2 center = float2(0.5, 0.5);
-        float dist = length(uv - center) / 0.7071;
-        mask = smoothstep(progress - edge, progress + edge, 1.0 - dist);
+        // Circle / Iris: opens from the center
+        d = length(uv - 0.5) / 0.7071;
     } else if (direction == 7) {
-        // Diamond
-        float2 center = float2(0.5, 0.5);
-        float dist = (abs(uv.x - center.x) + abs(uv.y - center.y));
-        mask = smoothstep(progress - edge, progress + edge, 1.0 - dist);
+        // Diamond: opens from the center
+        d = abs(uv.x - 0.5) + abs(uv.y - 0.5);
     } else if (direction == 8) {
         // Blinds
-        float slats = 8.0;
-        float slat = fract(uv.x * slats);
-        mask = smoothstep(progress - edge, progress + edge, slat);
+        d = fract(uv.x * 8.0);
     } else if (direction == 9) {
         // Star wipe: sharp 5-pointed star, point up + 20deg CW
         // At progress=0 nothing revealed, at progress=1 entire screen revealed
         float2 center = float2(0.5, 0.5);
-        float2 d = uv - center;
-        float angle = atan2(d.y, d.x) + M_PI_F / 2.0 + 20.0 * M_PI_F / 180.0;
-        float radius = length(d);
+        float2 fromCenter = uv - center;
+        float angle = atan2(fromCenter.y, fromCenter.x) + M_PI_F / 2.0 + 20.0 * M_PI_F / 180.0;
+        float radius = length(fromCenter);
 
         // Star shape in polar coords. Within each wedge of half-width
         // `wedge = π/5`, the star edge is the straight segment from the
@@ -81,13 +79,13 @@ inline float wipeMask(float2 uv, float progress, int direction) {
 
         // The farthest corner is at 0.707 from center. The minimum starR
         // (at valleys) is innerR = 0.38, so max starDist ≈ 1.86. Scale
-        // progress 0→1 to cover the full range, with a small overshoot.
-        float threshold = progress * 2.0;
-        mask = smoothstep(threshold - edge * 3.0, threshold + edge * 3.0, starDist);
-        mask = 1.0 - mask; // invert: inside star = revealed
+        // to cover the full range.
+        d = starDist * 0.5;
+        edge *= 1.5;
+        p = mix(-edge, 1.0 + edge, saturate(progress));
     }
 
-    return mask;
+    return 1.0 - smoothstep(p - edge, p + edge, d);
 }
 
 /// Two-input wipe: spatial cut between base (A) and layer (B).

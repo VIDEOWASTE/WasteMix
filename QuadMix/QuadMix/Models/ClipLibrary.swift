@@ -2,6 +2,8 @@ import Foundation
 import AVFoundation
 import UIKit
 import os.log
+import CoreTransferable
+import UniformTypeIdentifiers
 
 private let logger = Logger(subsystem: "com.wastemix.app", category: "cliplibrary")
 
@@ -20,6 +22,36 @@ struct Clip: Identifiable, Hashable {
         let f = DateFormatter()
         f.dateFormat = "MMM d · HH:mm:ss"
         return (isRecording ? "REC " : "IMP ") + f.string(from: createdAt)
+    }
+}
+
+/// A video picked from Photos, handed over as a file rather than loaded into
+/// memory. A few minutes of 4K is several GB, enough for iPadOS to kill the app.
+struct PickedMovie: Transferable {
+    let url: URL
+
+    /// Holds picked videos and photos for the current run only.
+    static let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("PickedMedia", isDirectory: true)
+
+    static func newURL(extension ext: String) throws -> URL {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory.appendingPathComponent(UUID().uuidString)
+            .appendingPathExtension(ext.isEmpty ? "mov" : ext)
+    }
+
+    /// Nothing refers to these after a relaunch (sources aren't restored), so
+    /// clear out the last run's copies at startup.
+    static func removeLeftovers() {
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .movie) { received in
+            let dest = try newURL(extension: received.file.pathExtension)
+            try FileManager.default.copyItem(at: received.file, to: dest)
+            return PickedMovie(url: dest)
+        }
     }
 }
 
@@ -46,18 +78,22 @@ final class ClipLibrary {
     /// Where the recorder should write its next mp4. The filename
     /// encodes the timestamp so newest-first sort is just a string sort.
     func newRecordingURL() -> URL {
+        uniqueURL(kind: "REC", ext: "mp4")
+    }
+
+    /// Timestamp plus a short random tail: two clips made in the same second
+    /// used to get the same name and the second replaced the first.
+    private func uniqueURL(kind: String, ext: String) -> URL {
         let stamp = Int(Date().timeIntervalSince1970)
-        let name = "WasteMix_REC_\(stamp).mp4"
-        return directory.appendingPathComponent(name)
+        let tail = UUID().uuidString.prefix(6)
+        return directory.appendingPathComponent("WasteMix_\(kind)_\(stamp)_\(tail).\(ext)")
     }
 
     /// Copy a video the user picked from Photos into the library.
     func importVideo(from sourceURL: URL) async -> Clip? {
-        let stamp = Int(Date().timeIntervalSince1970)
         let ext = sourceURL.pathExtension.isEmpty ? "mov" : sourceURL.pathExtension
-        let dest = directory.appendingPathComponent("WasteMix_IMP_\(stamp).\(ext)")
+        let dest = uniqueURL(kind: "IMP", ext: ext)
         do {
-            if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
             try fm.copyItem(at: sourceURL, to: dest)
         } catch {
             logger.error("import copy failed: \(error.localizedDescription)")
@@ -115,6 +151,11 @@ final class ClipLibrary {
                 let isRec = url.lastPathComponent.contains("_REC_")
                 built.append(await self.makeClip(for: url, isRecording: isRec))
             }
+            // Keep anything recorded or imported while the scan was running,
+            // and drop anything deleted meanwhile.
+            let scanned = Set(built.map(\.id))
+            built.removeAll { !self.fm.fileExists(atPath: $0.url.path) }
+            built.append(contentsOf: self.clips.filter { !scanned.contains($0.id) })
             built.sort { $0.createdAt > $1.createdAt }
             self.clips = built
         }

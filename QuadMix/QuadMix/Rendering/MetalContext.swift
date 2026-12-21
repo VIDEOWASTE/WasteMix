@@ -8,13 +8,13 @@ final class MetalContext {
     let device: MTLDevice
     let commandQueue: MTLCommandQueue
     let textureConverter: TextureConverter
-    var texturePool: TexturePool
 
     // Pipeline states
     let passthroughPipeline: MTLRenderPipelineState
     let passthroughOpacityPipeline: MTLRenderPipelineState
     let transformPipeline: MTLRenderPipelineState
     let pipPipeline: MTLRenderPipelineState
+    let slicePipeline: MTLRenderPipelineState
     let colorCorrectionPipeline: MTLRenderPipelineState
     let wipePipeline: MTLRenderPipelineState
     let wipeABPipeline: MTLRenderPipelineState
@@ -38,11 +38,6 @@ final class MetalContext {
         self.commandQueue = queue
 
         self.textureConverter = TextureConverter(device: device)
-        self.texturePool = TexturePool(
-            device: device,
-            width: Constants.defaultWidth,
-            height: Constants.defaultHeight
-        )
 
         // Fullscreen quad vertices
         let vertices: [Float] = [
@@ -103,11 +98,20 @@ final class MetalContext {
             fragmentName: "fragment_transform"
         )
 
-        // PIP pipeline (alpha blending enabled so transparent pixels show through)
-        self.pipPipeline = Self.makeBlendPipeline(
+        // PIP pipeline. Writes straight alpha; the compositor's blend pass
+        // applies it. Blending here as well applied it twice, which put dark
+        // fringes on soft keys.
+        self.pipPipeline = Self.makePipeline(
             device: device, library: library,
             vertexFunction: vertexFunc,
             fragmentName: "fragment_pip"
+        )
+
+        // Advanced Output slices (alpha blended for soft edges)
+        self.slicePipeline = Self.makeBlendPipeline(
+            device: device, library: library,
+            vertexFunction: vertexFunc,
+            fragmentName: "fragment_slice"
         )
 
         // Color correction pipeline

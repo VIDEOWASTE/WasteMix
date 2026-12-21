@@ -459,6 +459,7 @@ struct AdvancedOutputView: View {
                             Rectangle()
                                 .stroke(Color.white.opacity(0.3), lineWidth: 0.5)
                                 .frame(width: w, height: h)
+                                .rotationEffect(.degrees(Double(slice.rotation)))
                                 .position(x: x + w/2, y: y + h/2)
                                 .allowsHitTesting(false)
 
@@ -492,6 +493,7 @@ struct AdvancedOutputView: View {
                         Rectangle()
                             .stroke(R.opacity(0.5), lineWidth: 0.5)
                             .frame(width: w, height: h)
+                            .rotationEffect(.degrees(Double(outputConfig.screens[idx].slices[selIdx].rotation)))
                             .position(x: x + w/2, y: y + h/2)
                             .allowsHitTesting(false)
 
@@ -1021,6 +1023,7 @@ struct AdvancedOutputView: View {
             ExternalDisplayController.shared.show(renderEngine: renderEngine, screenIndex: screenIndex)
         } else {
             ExternalDisplayController.shared.hide()
+            outputConfig.liveOutputScreenIndex = screenIndex
             openSingleWindow(id: "liveOutput")
         }
     }
@@ -1180,6 +1183,10 @@ struct AdvancedOutputView: View {
             HStack(spacing: scaled(6, sc)) {
                 numField("ROT", slice.rotation, sc, range: -360...360, step: 1, fmt: "%.0f°")
                 numField("BRI", slice.brightness, sc, range: -1...1, step: 0.05)
+            }
+            // Two per row: three or more don't fit the panel, and the values
+            // (or the last field entirely) got squeezed out.
+            HStack(spacing: scaled(6, sc)) {
                 numField("CON", slice.contrast, sc, range: 0...2, step: 0.05)
             }
         }
@@ -1276,10 +1283,12 @@ struct AdvancedOutputView: View {
             HStack(spacing: scaled(6, sc)) {
                 numField("L", slice.blendLeft, sc, range: 0...0.5, step: 0.01)
                 numField("R", slice.blendRight, sc, range: 0...0.5, step: 0.01)
+            }
+            HStack(spacing: scaled(6, sc)) {
                 numField("T", slice.blendTop, sc, range: 0...0.5, step: 0.01)
                 numField("B", slice.blendBottom, sc, range: 0...0.5, step: 0.01)
             }
-            numField("GAMMA", slice.blendGamma, sc, range: 0.5...4.0, step: 0.1)
+            numField("GAM", slice.blendGamma, sc, range: 0.5...4.0, step: 0.1)
         }
     }
 

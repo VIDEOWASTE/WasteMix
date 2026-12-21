@@ -76,38 +76,33 @@ struct MeshWarp: Codable {
 
     /// Add one subdivision level (adds one row + one col each time)
     mutating func subdivide() {
-        // Preserve existing node positions by interpolating into new grid
-        let oldCols = cols
-        let oldRows = rows
-        let oldNodes = nodes
+        resample(cols: min(cols + 1, 16), rows: min(rows + 1, 16))
+    }
 
-        cols = min(cols + 1, 16)
-        rows = min(rows + 1, 16)
-
-        // Generate fresh grid, then blend in old positions where they map
-        nodes.removeAll()
-        for r in 0...rows {
-            for c in 0...cols {
-                // Find corresponding position in old grid
-                let oldC = Float(c) / Float(cols) * Float(oldCols)
-                let oldR = Float(r) / Float(rows) * Float(oldRows)
-
-                // If this maps exactly to an old node, use its position
-                let ci = Int(round(oldC))
-                let ri = Int(round(oldR))
-                if !oldNodes.isEmpty && ci <= oldCols && ri <= oldRows &&
-                   abs(oldC - Float(ci)) < 0.01 && abs(oldR - Float(ri)) < 0.01 {
-                    let oldIdx = ri * (oldCols + 1) + ci
-                    if oldIdx < oldNodes.count {
-                        nodes.append(oldNodes[oldIdx])
-                        continue
-                    }
+    /// Change the grid size while keeping the current warp. New nodes land on
+    /// the existing surface (bilinear between the four surrounding old nodes)
+    /// instead of snapping back to the unwarped position.
+    private mutating func resample(cols newCols: Int, rows newRows: Int) {
+        let old = self
+        cols = newCols
+        rows = newRows
+        guard old.nodes.count == (old.cols + 1) * (old.rows + 1) else {
+            generateGrid()
+            return
+        }
+        nodes = (0...newRows).flatMap { r in
+            (0...newCols).map { c in
+                let u = Float(c * old.cols) / Float(newCols)
+                let v = Float(r * old.rows) / Float(newRows)
+                let c0 = min(Int(u), old.cols - 1), r0 = min(Int(v), old.rows - 1)
+                let fu = u - Float(c0), fv = v - Float(r0)
+                func mix(_ key: KeyPath<WarpNode, Float>) -> Float {
+                    func at(_ col: Int, _ row: Int) -> Float { old.nodes[old.nodeIndex(col: col, row: row)][keyPath: key] }
+                    let top = at(c0, r0) * (1 - fu) + at(c0 + 1, r0) * fu
+                    let bottom = at(c0, r0 + 1) * (1 - fu) + at(c0 + 1, r0 + 1) * fu
+                    return top * (1 - fv) + bottom * fv
                 }
-                // Otherwise, default grid position
-                nodes.append(WarpNode(
-                    x: Float(c) / Float(cols),
-                    y: Float(r) / Float(rows)
-                ))
+                return WarpNode(x: mix(\.x), y: mix(\.y))
             }
         }
     }
@@ -124,39 +119,10 @@ struct MeshWarp: Codable {
         generateGrid()
     }
 
-    /// Inverse of subdivide — drops one row and one col, preserving any existing
-    /// node positions that map onto the coarser grid.
+    /// Inverse of subdivide — drops one row and one col.
     mutating func unsubdivide() {
         guard cols > 1 || rows > 1 else { return }
-
-        let oldCols = cols
-        let oldRows = rows
-        let oldNodes = nodes
-
-        cols = max(1, cols - 1)
-        rows = max(1, rows - 1)
-
-        nodes.removeAll()
-        for r in 0...rows {
-            for c in 0...cols {
-                let oldC = Float(c) / Float(cols) * Float(oldCols)
-                let oldR = Float(r) / Float(rows) * Float(oldRows)
-                let ci = Int(round(oldC))
-                let ri = Int(round(oldR))
-                if !oldNodes.isEmpty && ci <= oldCols && ri <= oldRows &&
-                   abs(oldC - Float(ci)) < 0.01 && abs(oldR - Float(ri)) < 0.01 {
-                    let oldIdx = ri * (oldCols + 1) + ci
-                    if oldIdx < oldNodes.count {
-                        nodes.append(oldNodes[oldIdx])
-                        continue
-                    }
-                }
-                nodes.append(WarpNode(
-                    x: Float(c) / Float(cols),
-                    y: Float(r) / Float(rows)
-                ))
-            }
-        }
+        resample(cols: max(1, cols - 1), rows: max(1, rows - 1))
     }
 }
 
@@ -305,6 +271,9 @@ final class OutputConfig {
     var globalNDIName: String = "WasteMix Program"
     var isAdvancedOutputOpen: Bool = false
     var selectedScreenIndex: Int = 0
+    /// Which screen the live output window shows. Set when it's opened, so
+    /// selecting another screen to edit doesn't switch what the audience sees.
+    var liveOutputScreenIndex: Int = 0
     var selectedSliceIndex: Int = 0
     var selectedNodeIndex: Int? = nil
     var showMeshWarp: Bool = false

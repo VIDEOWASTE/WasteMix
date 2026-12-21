@@ -13,6 +13,10 @@ final class ExternalDisplayController {
     static let shared = ExternalDisplayController()
 
     private var window: UIWindow?
+    /// Remembered separately: once unplugged, UIKit moves the window to
+    /// another screen, so `window.screen` no longer says where it was.
+    private weak var attachedScreen: UIScreen?
+    private var attachedIndex: Int?
     private weak var renderEngine: RenderEngine?
     private var screenIndex: Int = 0
     private var isShowing: Bool = false
@@ -64,7 +68,7 @@ final class ExternalDisplayController {
             return
         }
         // Don't double-attach.
-        if window?.screen == externalScreen { return }
+        if window != nil, attachedScreen === externalScreen, attachedIndex == screenIndex { return }
         window?.isHidden = true
 
         // Prefer a UIWindowScene tied to the external screen if iPadOS has
@@ -98,6 +102,8 @@ final class ExternalDisplayController {
         // Don't makeKeyAndVisible — that would steal first responder from
         // the main mixer window. Just show.
         window = win
+        attachedScreen = externalScreen
+        attachedIndex = screenIndex
     }
 
     @objc private func screenConnected(_ note: Notification) {
@@ -110,7 +116,7 @@ final class ExternalDisplayController {
     @objc private func screenDisconnected(_ note: Notification) {
         // Display unplugged — release the orphan window.
         DispatchQueue.main.async { [weak self] in
-            if (note.object as? UIScreen) == self?.window?.screen {
+            if let gone = note.object as? UIScreen, gone === self?.attachedScreen {
                 self?.window?.isHidden = true
                 self?.window = nil
             }

@@ -118,8 +118,10 @@ struct WasteMixApp: App {
     @State private var inputManager: InputManager
     @State private var renderEngine: RenderEngine
     @Environment(\.scenePhase) private var scenePhase
+    @State private var wasInBackground = false
 
     init() {
+        PickedMovie.removeLeftovers()
         // Build the engine eagerly at app init so any scene (including ones
         // restored before MixerView appears) can use it. Previously the
         // engine was created lazily inside MixerView's `onAppear`, so a
@@ -148,8 +150,18 @@ struct WasteMixApp: App {
             .tint(Color(red: 1.0, green: 0.15, blue: 0.15))
             .onChange(of: scenePhase) { _, newPhase in
                 switch newPhase {
-                case .active: renderEngine.resumeForForeground()
-                case .inactive, .background: renderEngine.pauseForBackground()
+                case .active:
+                    guard wasInBackground else { return }
+                    wasInBackground = false
+                    renderEngine.resumeForForeground()
+                    inputManager.ndiDiscovery.restartDiscovery()
+                case .background:
+                    wasInBackground = true
+                    renderEngine.pauseForBackground()
+                // Inactive is Control Center, a notification, the app switcher
+                // or a system alert. The show must keep going through those.
+                // Only save settings, as a Mac can quit without a background step.
+                case .inactive: mixerState.savePersistedSettings()
                 @unknown default: break
                 }
             }
@@ -195,7 +207,7 @@ struct WasteMixApp: App {
         WindowGroup("Output", id: "liveOutput") {
             OutputDisplayView(
                 renderEngine: renderEngine,
-                screenIndex: renderEngine.outputConfig.selectedScreenIndex
+                screenIndex: renderEngine.outputConfig.liveOutputScreenIndex
             )
             .preferredColorScheme(.dark)
         }

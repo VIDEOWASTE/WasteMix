@@ -70,6 +70,12 @@ final class AudioEngine {
     }
 
     private(set) var isRunning = false
+    /// Someone asked for audio and hasn't called stop(). Lets us tell "stopped
+    /// by the system" from "not wanted".
+    @ObservationIgnored private var isWanted = false
+    @ObservationIgnored private var isRequestingAccess = false
+    @ObservationIgnored private var restartPending = false
+    @ObservationIgnored private var observers: [NSObjectProtocol] = []
 
     /// Why the audio engine isn't producing data — surfaced to the UI so
     /// AudioReact / Visualizer panels can show "Mic permission needed"
@@ -88,6 +94,7 @@ final class AudioEngine {
         // Pre-allocate FFT work buffers
         window = [Float](repeating: 0, count: fftSize)
         vDSP_hann_window(&window, vDSP_Length(fftSize), Int32(vDSP_HANN_NORM))
+        windowSum = max(vDSP.sum(window), 1)
         windowed = [Float](repeating: 0, count: fftSize)
         realIn = [Float](repeating: 0, count: fftSize)
         imagIn = [Float](repeating: 0, count: fftSize)
@@ -95,16 +102,60 @@ final class AudioEngine {
         imagOut = [Float](repeating: 0, count: fftSize)
         magnitudes = [Float](repeating: 0, count: fftSize / 2)
         waveformBuf = [Float](repeating: 0, count: fftSize)
+        subBassHistory = [Float](repeating: 0, count: Self.subBassWindow)
+        observeInterruptions()
     }
 
     deinit {
+        observers.forEach(NotificationCenter.default.removeObserver)
         stop()
         if let setup = fftSetup { vDSP_DFT_DestroySetup(setup) }
     }
 
+    // MARK: - Recovery
+
+    /// A phone call, Siri, plugging in an interface or unplugging a headset all
+    /// stop AVAudioEngine and leave it stopped. Meters and audio react stayed
+    /// dead until relaunch because `isRunning` still said true.
+    private func observeInterruptions() {
+        let nc = NotificationCenter.default
+        observers = [
+            nc.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { [weak self] note in
+                guard let self, let changed = note.object as? AVAudioEngine, changed === self.engine else { return }
+                self.scheduleRestart()
+            },
+            nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+                let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+                if raw == AVAudioSession.InterruptionType.ended.rawValue { self?.scheduleRestart() }
+            },
+            nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
+                Self.didConfigureAudioSession = false
+                self?.scheduleRestart()
+            },
+        ]
+    }
+
+    /// Restart shortly, folding a burst of notifications into one attempt.
+    private func scheduleRestart() {
+        guard isWanted, !restartPending else { return }
+        restartPending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self else { return }
+            self.restartPending = false
+            self.recoverIfNeeded()
+        }
+    }
+
+    /// Restart capture if it's wanted but the system has stopped it.
+    func recoverIfNeeded() {
+        guard isWanted, engine?.isRunning != true else { return }
+        tearDown()
+        start()
+    }
+
     func start() {
-        NSLog("[AudioEngine] start() called, isRunning=%d", isRunning ? 1 : 0)
-        guard !isRunning else { return }
+        guard !isRunning, !isRequestingAccess else { return }
+        isWanted = true
 
         let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
         NSLog("[AudioEngine] mic auth status = %d", micStatus.rawValue)
@@ -126,9 +177,12 @@ final class AudioEngine {
             // (CoreAudio AUIOBase Initialize error -50). Calling
             // requestAccess explicitly drives the TCC prompt and only
             // then do we touch the engine.
+            isRequestingAccess = true
             AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
                 DispatchQueue.main.async {
                     guard let self = self else { return }
+                    self.isRequestingAccess = false
+                    guard self.isWanted else { return }
                     if granted {
                         self.startEngine()
                     } else {
@@ -230,6 +284,11 @@ final class AudioEngine {
     }
 
     func stop() {
+        isWanted = false
+        tearDown()
+    }
+
+    private func tearDown() {
         engine?.inputNode.removeTap(onBus: 0)
         engine?.stop()
         engine = nil
@@ -238,11 +297,16 @@ final class AudioEngine {
     }
 
     private func processBuffer(_ buffer: AVAudioPCMBuffer, sampleRate: Float, halfFFT: Int) {
-        guard let channelData = buffer.floatChannelData?[0],
+        guard let allSamples = buffer.floatChannelData?[0],
               let setup = fftSetup else { return }
 
         let frameCount = Int(buffer.frameLength)
         let count = min(frameCount, fftSize)
+        guard count > 0 else { return }
+        // iOS often hands over ~100 ms at a time. Analyse the newest part, not
+        // the oldest, so visuals follow the beat more closely.
+        let channelData = allSamples + (frameCount - count)
+        let subBassAmplitude = measureSubBass(allSamples, count: frameCount, sampleRate: sampleRate)
 
         // RMS level
         var rms: Float = 0
@@ -325,7 +389,10 @@ final class AudioEngine {
 
         // Update on main thread
         let newLevel = min(rms * 5, 1.0) // scale up for visibility
-        let newSubBass = bandLevel(low: 20, high: 60)
+        // Same scale as the other bands: relative to the loudest frequency.
+        // (`maxMag` / sum of the Hann window = that frequency's amplitude.)
+        let loudest = maxMag / windowSum
+        let newSubBass = maxMag > 0.001 ? min(1, subBassAmplitude / loudest) : 0
         let newBass = bandLevel(low: 60, high: 250)
         let newLowMid = bandLevel(low: 250, high: 500)
         let newMid = bandLevel(low: 500, high: 2000)
@@ -359,6 +426,48 @@ final class AudioEngine {
             self.spectrum = newSpectrum
             self.waveform = newWaveform
         }
+    }
+
+    // MARK: - Sub bass
+
+    /// The 1024-point FFT can't resolve 20-60 Hz: at 48 kHz that range is less
+    /// than one bin, and it's the one zeroed for DC, so Sub Bass always read 0.
+    /// This measures it over a longer window at a few fixed frequencies.
+    private static let subBassWindow = 4096
+    private static let subBassFrequencies: [Float] = [25, 35, 45, 55]
+    @ObservationIgnored private var subBassHistory: [Float] = []
+    /// Windowed cosine and sine per frequency, rebuilt if the rate changes.
+    @ObservationIgnored private var subBassTables: [(cos: [Float], sin: [Float])] = []
+    @ObservationIgnored private var subBassTableRate: Float = 0
+    @ObservationIgnored private var windowSum: Float = 1
+
+    /// Mean amplitude across the sub-bass range. Audio thread only.
+    private func measureSubBass(_ samples: UnsafePointer<Float>, count: Int, sampleRate: Float) -> Float {
+        let n = Self.subBassWindow
+        if subBassTableRate != sampleRate {
+            subBassTableRate = sampleRate
+            let hann = vDSP.window(ofType: Float.self, usingSequence: .hanningDenormalized, count: n, isHalfWindow: false)
+            let scale = 1 / max(vDSP.sum(hann), 1)
+            subBassTables = Self.subBassFrequencies.map { f in
+                let step = 2 * Float.pi * f / sampleRate
+                return (cos: (0..<n).map { hann[$0] * scale * cosf(step * Float($0)) },
+                        sin: (0..<n).map { hann[$0] * scale * sinf(step * Float($0)) })
+            }
+        }
+
+        // Slide the new samples in at the end.
+        let new = min(count, n)
+        subBassHistory.withUnsafeMutableBufferPointer { h in
+            guard let base = h.baseAddress else { return }
+            memmove(base, base + new, (n - new) * MemoryLayout<Float>.size)
+            memcpy(base + (n - new), samples + (count - new), new * MemoryLayout<Float>.size)
+        }
+
+        var total: Float = 0
+        for table in subBassTables {
+            total += hypotf(vDSP.dot(subBassHistory, table.cos), vDSP.dot(subBassHistory, table.sin))
+        }
+        return total / Float(subBassTables.count)
     }
 
     /// Get the level for a specific band by index (0-6)

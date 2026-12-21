@@ -80,7 +80,11 @@ final class CompositorPipeline {
             let ch = channels[i]
 
             if let progress = ch.wipeProgress, let dir = ch.wipeDirection {
-                renderWipeAB(base: src, layer: ch.texture, progress: progress, direction: dir, target: dst, commandBuffer: commandBuffer)
+                // Blend the channel at full first (blend mode, key/PIP alpha,
+                // master level), then wipe between "without" and "with" it.
+                // Wiping to the raw channel ignored all of those.
+                blendNormal(base: src, layer: ch.texture, mode: ch.blendMode, opacity: ch.opacity, target: texC, commandBuffer: commandBuffer)
+                renderWipeAB(base: src, layer: texC, progress: progress, direction: dir, target: dst, commandBuffer: commandBuffer)
             } else {
                 blendNormal(base: src, layer: ch.texture, mode: ch.blendMode, opacity: ch.opacity, target: dst, commandBuffer: commandBuffer)
             }

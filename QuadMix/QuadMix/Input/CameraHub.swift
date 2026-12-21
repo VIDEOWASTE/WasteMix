@@ -22,6 +22,8 @@ final class CameraHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     @ObservationIgnored let session: AVCaptureSession
     @ObservationIgnored private let queue = DispatchQueue(label: "com.wastemix.camerahub")
     @ObservationIgnored private let lock = NSLock()
+    /// True while the app is in the background. Only touched on `queue`.
+    @ObservationIgnored private var isPaused = false
 
     @ObservationIgnored private var inputs: [AVCaptureDevice.Position: AVCaptureDeviceInput] = [:]
     @ObservationIgnored private var outputs: [AVCaptureDevice.Position: AVCaptureVideoDataOutput] = [:]
@@ -120,6 +122,15 @@ final class CameraHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             for missing in knownIDs.subtracting(attachedIDs) {
                 self.detachExternalInput(uniqueID: missing)
             }
+            // Plugged back in while a channel is still set to it: pick up
+            // where it left off instead of staying black.
+            var reattached = false
+            for (uid, users) in self.externalConsumers
+            where users.count > 0 && attachedIDs.contains(uid) && self.externalInputs[uid] == nil {
+                self.attachExternalInputIfNeeded(uniqueID: uid)
+                reattached = true
+            }
+            if reattached { self.startIfNeeded() }
         }
     }
 
@@ -146,8 +157,6 @@ final class CameraHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             guard let self = self else { return }
             self.consumers[position]?.remove(source)
             let positionConsumers = self.consumers[position]?.count ?? 0
-            let totalConsumers = self.consumers.values.reduce(0) { $0 + $1.count }
-
             // On non-multi-cam devices (iPads with chips older than A12 — iPad
             // 6/7, iPad Pro 1st/2nd gen, iPad Air 2 etc.), a regular
             // AVCaptureSession only allows ONE camera input at a time. To
@@ -158,9 +167,39 @@ final class CameraHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                 self.detachInput(for: position)
             }
 
-            if totalConsumers == 0 && self.session.isRunning {
+            if positionConsumers == 0 {
+                // Next use should start black, not on an old frame.
+                self.lock.lock()
+                self.latestBuffers.removeValue(forKey: position)
+                self.lock.unlock()
+            }
+
+            // Counts capture cards too: clearing a built-in camera used to
+            // stop an HDMI input running on another channel.
+            if self.consumerCount == 0 && self.session.isRunning {
                 self.session.stopRunning()
             }
+        }
+    }
+
+    /// Channels currently using any camera. Call on `queue`.
+    private var consumerCount: Int {
+        consumers.values.reduce(0) { $0 + $1.count }
+            + externalConsumers.values.reduce(0) { $0 + $1.count }
+    }
+
+    private func startIfNeeded() {
+        guard !isPaused else { return }  // reattachAllConsumers() starts it on return
+        if consumerCount > 0 && !session.isRunning { session.startRunning() }
+    }
+
+    /// Same queue as every start, so a quick background/foreground flip can't
+    /// run them out of order and leave the cameras off.
+    func pauseSession() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.isPaused = true
+            if self.session.isRunning { self.session.stopRunning() }
         }
     }
 
@@ -218,9 +257,7 @@ final class CameraHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                 self.detachExternalInput(uniqueID: uniqueID)
             }
 
-            let totalBuiltIn = self.consumers.values.reduce(0) { $0 + $1.count }
-            let totalExternal = self.externalConsumers.values.reduce(0) { $0 + $1.count }
-            if totalBuiltIn + totalExternal == 0 && self.session.isRunning {
+            if self.consumerCount == 0 && self.session.isRunning {
                 self.session.stopRunning()
             }
         }
@@ -320,6 +357,7 @@ final class CameraHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     func reattachAllConsumers() {
         queue.async { [weak self] in
             guard let self = self else { return }
+            self.isPaused = false
             for (position, hashTable) in self.consumers where hashTable.count > 0 {
                 if self.inputs[position] == nil {
                     self.attachInputIfNeeded(position: position)
@@ -330,11 +368,7 @@ final class CameraHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
                     self.attachExternalInputIfNeeded(uniqueID: uid)
                 }
             }
-            let total = self.consumers.values.reduce(0) { $0 + $1.count }
-                      + self.externalConsumers.values.reduce(0) { $0 + $1.count }
-            if total > 0 && !self.session.isRunning {
-                self.session.startRunning()
-            }
+            self.startIfNeeded()
         }
     }
 
@@ -428,6 +462,7 @@ final class CameraHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         session.addInput(input)
         guard session.canAddOutput(output) else {
             NSLog("[CameraHub] canAddOutput false for pos=%d", position.rawValue)
+            session.removeInput(input)
             session.commitConfiguration()
             return
         }
@@ -526,6 +561,11 @@ final class CameraHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         let err = note.userInfo?[AVCaptureSessionErrorKey] as? NSError
         let code = err?.code ?? -1
         NSLog("[CameraHub] runtimeError code=%d desc=%@", code, err?.localizedDescription ?? "?")
+        // The session has stopped by now. Try again after a moment; spaced out
+        // so a fault that persists can't turn into a tight loop.
+        queue.asyncAfter(deadline: .now() + 1) { [weak self] in
+            self?.startIfNeeded()
+        }
     }
     @objc private func handleInterrupted(_ note: Notification) {
         let reason = (note.userInfo?[AVCaptureSessionInterruptionReasonKey] as? Int) ?? -1
@@ -536,11 +576,7 @@ final class CameraHub: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         queue.async { [weak self] in
             guard let self = self else { return }
             // Only restart if there's still at least one consumer.
-            let total = self.consumers.values.reduce(0) { $0 + $1.count }
-                      + self.externalConsumers.values.reduce(0) { $0 + $1.count }
-            if total > 0 && !self.session.isRunning {
-                self.session.startRunning()
-            }
+            self.startIfNeeded()
         }
     }
 }

@@ -7,6 +7,9 @@ import CoreVideo
 final class CameraSource: NSObject, FrameProvider {
     let position: AVCaptureDevice.Position
     private(set) var isActive = false
+    /// Set by start(), cleared by stop(). The permission prompt can outlive the
+    /// source; without this a cleared channel could still switch the camera on.
+    private var wantsToRun = false
 
     init(position: AVCaptureDevice.Position) {
         self.position = position
@@ -18,16 +21,18 @@ final class CameraSource: NSObject, FrameProvider {
     }
 
     func start() {
+        wantsToRun = true
         Task { @MainActor in
             let granted = await Self.requestPermission()
             NSLog("[Camera] Permission granted: %d for position %d", granted ? 1 : 0, position.rawValue)
-            guard granted else { return }
+            guard granted, wantsToRun else { return }
             CameraHub.shared.register(self, position: self.position)
             self.isActive = true
         }
     }
 
     func stop() {
+        wantsToRun = false
         CameraHub.shared.unregister(self, position: self.position)
         isActive = false
     }

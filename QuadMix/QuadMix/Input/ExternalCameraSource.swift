@@ -10,6 +10,8 @@ final class ExternalCameraSource: NSObject, FrameProvider {
     let uniqueID: String
     let displayName: String
     private(set) var isActive = false
+    /// See CameraSource.wantsToRun.
+    private var wantsToRun = false
 
     init(uniqueID: String, displayName: String) {
         self.uniqueID = uniqueID
@@ -22,16 +24,18 @@ final class ExternalCameraSource: NSObject, FrameProvider {
     }
 
     func start() {
+        wantsToRun = true
         Task { @MainActor in
             let granted = await CameraSource.requestPermission()
             NSLog("[ExternalCamera] permission=%d uniqueID=%@", granted ? 1 : 0, uniqueID)
-            guard granted else { return }
+            guard granted, wantsToRun else { return }
             CameraHub.shared.registerExternal(self, uniqueID: uniqueID)
             isActive = true
         }
     }
 
     func stop() {
+        wantsToRun = false
         CameraHub.shared.unregisterExternal(self, uniqueID: uniqueID)
         isActive = false
     }

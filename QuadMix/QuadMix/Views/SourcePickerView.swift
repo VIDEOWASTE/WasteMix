@@ -25,7 +25,13 @@ struct SourcePickerView: View {
     /// The selected/reactive band — this is now routed directly through
     /// `channel.visualizerParams.reactiveBand`. Tapping a tab routes
     /// reactivity to that band AND switches the editor to its params.
-    private var selectedEnvBand: Int { channel.visualizerParams.reactiveBand }
+    private var selectedEnvBand: Int {
+        max(0, min(EnvelopeBand.allCases.count - 1, channel.visualizerParams.reactiveBand))
+    }
+    /// Identifies the newest photo/video pick, so a slow earlier one that
+    /// finishes loading late can't replace it.
+    @State private var latestMediaLoad = UUID()
+    @State private var mediaLoadFailed = false
 
     private func close() {
         if let onClose = onClose { onClose() } else { dismiss() }
@@ -248,6 +254,11 @@ struct SourcePickerView: View {
         }
         .onChange(of: selectedImageItem) { _, newItem in
             if let item = newItem { loadMedia(from: item, isVideo: false) }
+        }
+        .alert("Couldn't load that item", isPresented: $mediaLoadFailed) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("It may still be downloading from iCloud, or there may not be enough free space.")
         }
         .onAppear {
             cameraStatus = AVCaptureDevice.authorizationStatus(for: .video)
@@ -627,21 +638,30 @@ struct SourcePickerView: View {
     }
 
     private func loadMedia(from item: PhotosPickerItem, isVideo: Bool) {
-        Task {
-            if let data = try? await item.loadTransferable(type: Data.self) {
-                let ext = isVideo ? "mov" : "png"
-                let tempURL = FileManager.default.temporaryDirectory
-                    .appendingPathComponent(UUID().uuidString)
-                    .appendingPathExtension(ext)
-                try? data.write(to: tempURL)
-
-                await MainActor.run {
-                    if isVideo {
-                        selectSource(.mediaFile(url: tempURL))
-                    } else {
-                        selectSource(.image(url: tempURL))
+        let load = UUID()
+        latestMediaLoad = load
+        let sourceBefore = channel.source?.id
+        Task { @MainActor in
+            var picked: ContentSource?
+            do {
+                if isVideo {
+                    if let movie = try await item.loadTransferable(type: PickedMovie.self) {
+                        picked = .mediaFile(url: movie.url)
                     }
+                } else if let data = try await item.loadTransferable(type: Data.self) {
+                    let url = try PickedMovie.newURL(extension: "img")
+                    try data.write(to: url)
+                    picked = .image(url: url)
                 }
+            } catch {
+                NSLog("[SourcePicker] media load failed: %@", error.localizedDescription)
+            }
+            // Dropped if something else was picked while this was loading.
+            guard latestMediaLoad == load, channel.source?.id == sourceBefore else { return }
+            if let picked {
+                selectSource(picked)
+            } else {
+                mediaLoadFailed = true
             }
         }
     }

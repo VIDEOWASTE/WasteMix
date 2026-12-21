@@ -18,6 +18,9 @@ final class TransitionEngine {
         let config = channel.transitionConfig
 
         if config.type == .cut {
+            // Drop any transition already running on this channel, otherwise
+            // it would pull the fader away again on the next frame.
+            cancelTransition(for: channel)
             channel.faderLevel = targetLevel
             return
         }
@@ -42,17 +45,30 @@ final class TransitionEngine {
             guard id < channels.count else { continue }
             let channel = channels[id]
 
-            let elapsed = timestamp - transition.startTime
-            var progress = Float(min(elapsed / transition.duration, 1.0))
+            // `isTransitioning` cleared from outside (e.g. a preset load)
+            // means the transition was cancelled.
+            guard channel.isTransitioning else {
+                completed.append(id)
+                continue
+            }
+
+            let elapsed = max(0, timestamp - transition.startTime)
+            // A zero/negative saved duration would divide by zero.
+            var progress = Float(min(elapsed / max(transition.duration, 0.001), 1.0))
 
             // Ease in-out curve
             progress = progress * progress * (3.0 - 2.0 * progress)
 
             switch transition.type {
-            case .mix:
+            case .mix,
+                 .wipeLeft, .wipeRight, .wipeUp, .wipeDown,
+                 .wipeDiagTL, .wipeDiagTR, .wipeCircle, .wipeDiamond, .wipeBlinds, .wipeStar:
+                // Wipes move the fader exactly like a mix does. The render loop
+                // uses the fader position as the wipe position, so an automatic
+                // wipe matches a hand-moved one in both directions.
                 let newLevel = transition.startLevel + (transition.targetLevel - transition.startLevel) * progress
                 channel.faderLevel = newLevel
-                                channel.transitionProgress = progress
+                channel.transitionProgress = progress
 
             case .dipToBlack:
                 let newLevel: Float
@@ -64,15 +80,6 @@ final class TransitionEngine {
                     newLevel = transition.targetLevel * phase
                 }
                 channel.faderLevel = newLevel
-                channel.transitionProgress = progress
-
-            case .wipeLeft, .wipeRight, .wipeUp, .wipeDown,
-                 .wipeDiagTL, .wipeDiagTR, .wipeCircle, .wipeDiamond, .wipeBlinds, .wipeStar:
-                // For wipes: set fader to target immediately so the channel is visible,
-                // but the wipe shader uses transitionProgress to spatially reveal/hide
-                if channel.faderLevel < transition.targetLevel {
-                    channel.faderLevel = transition.targetLevel
-                }
                 channel.transitionProgress = progress
 
             case .cut:
