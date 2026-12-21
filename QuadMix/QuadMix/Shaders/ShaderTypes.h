@@ -45,6 +45,17 @@ struct PIPUniforms {
     float padding1;
 };
 
+// Advanced Output slice: which part of the source it shows, soft edges
+// (fractions of the slice) and picture adjustments.
+struct SliceUniforms {
+    simd_float4 sourceRect;  // x, y, w, h
+    simd_float4 blend;       // left, right, top, bottom
+    float blendGamma;
+    float brightness;
+    float contrast;
+    float padding;
+};
+
 // Per-channel source-framing transform. Sized so the source's apparent
 // rectangle fits or fills the target canvas after rotation.
 struct TransformUniforms {

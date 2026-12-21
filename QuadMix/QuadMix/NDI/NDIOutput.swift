@@ -11,13 +11,26 @@ final class NDIOutput {
     private(set) var isActive = false
     let name: String
 
-    // Three malloc'd buffers cycled per send. Combined with the dedicated
-    // serial sendQueue below, this lets NDIWrapper_SendVideo run off-thread
-    // without racing on a single buffer when frames pile up.
-    private static let ringCapacity = 3
-    private var bufferRing: [UnsafeMutableRawPointer] = []
-    private var bufferRingByteCount: Int = 0
-    private var bufferIndex: Int = 0
+    /// One frame's bytes. Reference counted, so memory still being filled on
+    /// a Metal thread or read by the NDI library can't be freed under them.
+    private final class FrameBuffer {
+        let bytes: UnsafeMutableRawPointer
+        let count: Int
+        init(count: Int) {
+            self.count = count
+            bytes = .allocate(byteCount: count, alignment: 16)
+        }
+        deinit { bytes.deallocate() }
+    }
+
+    /// Buffers ready for reuse, guarded by `senderLock` like the two below.
+    private var idleBuffers: [FrameBuffer] = []
+    /// NDI reads the last submitted buffer until the next send (or destroy).
+    private var bufferInUseByNDI: FrameBuffer?
+    /// Frames copied but not sent yet. When the network can't keep up, new
+    /// frames are dropped instead of overwriting ones that are still waiting.
+    private var pendingFrames = 0
+    private static let maxPendingFrames = 2
 
     /// Dedicated serial queue for NDI sends — keeps the Metal completion
     /// thread from blocking on network/encode work, which was a major source
@@ -51,12 +64,9 @@ final class NDIOutput {
         senderLock.lock()
         if let s = sender { NDIWrapper_DestroySender(s) }
         sender = nil
-        // Buffers can only be freed after the queue is drained AND the
-        // sender is destroyed — the NDI lib pins the most recently
-        // submitted buffer until the next send (or destroy).
-        for buf in bufferRing { free(buf) }
-        bufferRing.removeAll()
-        bufferRingByteCount = 0
+        // Safe to let go only now that the sender is destroyed.
+        bufferInUseByNDI = nil
+        idleBuffers.removeAll()
         senderLock.unlock()
     }
 
@@ -81,45 +91,34 @@ final class NDIOutput {
             senderLock.unlock()
             return
         }
-
-        // Lazy-init the buffer ring whenever the size changes
-        if bufferRing.isEmpty || bufferRingByteCount != totalBytes {
-            for buf in bufferRing { free(buf) }
-            bufferRing.removeAll()
-            for _ in 0..<Self.ringCapacity {
-                if let p = malloc(totalBytes) { bufferRing.append(p) }
-            }
-            bufferRingByteCount = totalBytes
-            bufferIndex = 0
-        }
-        guard !bufferRing.isEmpty else {
+        guard pendingFrames < Self.maxPendingFrames else {
             senderLock.unlock()
             return
         }
-
-        let buf = bufferRing[bufferIndex]
-        bufferIndex = (bufferIndex + 1) % bufferRing.count
+        idleBuffers.removeAll { $0.count != totalBytes }
+        let buffer = idleBuffers.popLast() ?? FrameBuffer(count: totalBytes)
+        pendingFrames += 1
         senderLock.unlock()
 
         // Synchronous CPU read while we still hold the readback texture
         // (called from Metal completion handler so the blit is done).
-        texture.getBytes(buf, bytesPerRow: bytesPerRow,
+        texture.getBytes(buffer.bytes, bytesPerRow: bytesPerRow,
                          from: MTLRegion(origin: MTLOrigin(), size: MTLSize(width: width, height: height, depth: 1)),
                          mipmapLevel: 0)
 
-        // Hand off send to our own queue. We use the async API: the NDI lib
-        // pins our buffer until the next async send fires, which is why we
-        // keep a ring of 3 — by the time we cycle back to buf[0], buf[1] and
-        // buf[2] have each been async-sent and released.
         sendQueue.async { [weak self] in
             guard let self = self else { return }
             // Re-check under the sender lock so stop() (which acquires the
             // same lock) can't race us into a destroyed sender.
             self.senderLock.lock()
             defer { self.senderLock.unlock() }
+            self.pendingFrames -= 1
             guard self.isActive, let s = self.sender else { return }
-            NDIWrapper_SendVideoAsync(s, buf.assumingMemoryBound(to: UInt8.self),
+            NDIWrapper_SendVideoAsync(s, buffer.bytes.assumingMemoryBound(to: UInt8.self),
                                       Int32(width), Int32(height), Int32(bytesPerRow))
+            // That call released the previous buffer and now holds this one.
+            if let released = self.bufferInUseByNDI { self.idleBuffers.append(released) }
+            self.bufferInUseByNDI = buffer
         }
     }
 }

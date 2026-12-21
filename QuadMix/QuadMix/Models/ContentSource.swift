@@ -200,7 +200,10 @@ struct VisualizerParams: Codable, Equatable {
         kickStrength = try c.decodeIfPresent(Float.self, forKey: .kickStrength) ?? 0.6
         swayAmount = try c.decodeIfPresent(Float.self, forKey: .swayAmount) ?? 0.5
         smoothing = try c.decodeIfPresent(Float.self, forKey: .smoothing) ?? 0.5
-        reactiveBand = try c.decodeIfPresent(Int.self, forKey: .reactiveBand) ?? 0
+        // Presets from the 5-band era can hold a band that no longer exists;
+        // it's used as an index into `envelopes`, so it must stay in range.
+        reactiveBand = min(max(try c.decodeIfPresent(Int.self, forKey: .reactiveBand) ?? 0, 0),
+                           EnvelopeBand.allCases.count - 1)
         var envs = try c.decodeIfPresent([EnvelopeChannel].self, forKey: .envelopes)
             ?? Self.defaultEnvelopes()
         // Tolerate fewer/more saved channels (e.g. presets from when this

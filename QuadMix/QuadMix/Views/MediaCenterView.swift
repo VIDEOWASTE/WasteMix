@@ -15,6 +15,7 @@ struct MediaCenterView: View {
 
     @State private var selectedImportItem: PhotosPickerItem?
     @State private var importing = false
+    @State private var importFailed = false
     @State private var pendingDelete: Clip?
 
     private let R = Color(red: 1.0, green: 0.15, blue: 0.15)
@@ -41,6 +42,11 @@ struct MediaCenterView: View {
                     importing = false
                 }
             }
+        }
+        .alert("Couldn't import that video", isPresented: $importFailed) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("It may still be downloading from iCloud, or there may not be enough free space.")
         }
         .alert("Delete clip?", isPresented: Binding(
             get: { pendingDelete != nil },
@@ -138,15 +144,13 @@ struct MediaCenterView: View {
     }
 
     private func importClip(from item: PhotosPickerItem) async {
-        // Photos returns transferable Data — write it to a temp file
-        // and have the library copy it into Documents/Clips.
-        guard let data = try? await item.loadTransferable(type: Data.self) else { return }
-        let temp = FileManager.default.temporaryDirectory
-            .appendingPathComponent(UUID().uuidString)
-            .appendingPathExtension("mov")
-        try? data.write(to: temp)
-        _ = await clipLibrary.importVideo(from: temp)
-        try? FileManager.default.removeItem(at: temp)
+        guard let movie = try? await item.loadTransferable(type: PickedMovie.self) else {
+            await MainActor.run { importFailed = true }
+            return
+        }
+        let clip = await clipLibrary.importVideo(from: movie.url)
+        try? FileManager.default.removeItem(at: movie.url)
+        if clip == nil { await MainActor.run { importFailed = true } }
     }
 }
 

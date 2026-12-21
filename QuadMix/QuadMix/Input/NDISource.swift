@@ -10,18 +10,51 @@ struct NDIDiscoveredSource: Equatable {
 final class NDISource: FrameProvider {
     private var _latestPixelBuffer: CVPixelBuffer?
     private let lock = NSLock()
-    private let receiverLock = NSLock()
     private(set) var isActive = false
 
     let sourceName: String
     let ipAddress: String
 
-    private var receiver: NDIReceiverRef?
-    private var receiveQueue: DispatchQueue?
-    /// Signaled by the receive loop when it has fully exited; `stop()` waits
-    /// on this with a short timeout so we don't sleep blindly for 200ms on
-    /// the calling thread (UI thread when changing channel sources).
-    private let stoppedSemaphore = DispatchSemaphore(value: 0)
+    /// One connection. The receive loop is the only thing that touches the
+    /// receiver and it frees everything when it exits, so `stop()` just raises
+    /// a flag instead of making the UI wait up to 200 ms for the network.
+    private final class Connection {
+        let receiver: NDIReceiverRef
+        private let name: UnsafeMutablePointer<CChar>
+        private let address: UnsafeMutablePointer<CChar>?
+        private let lock = NSLock()
+        private var cancelled = false
+
+        init?(sourceName: String, ipAddress: String) {
+            // NDI keeps pointers to these strings for the whole connection.
+            guard let name = strdup(sourceName) else { return nil }
+            let address = ipAddress.isEmpty ? nil : strdup(ipAddress)
+            guard let receiver = NDIWrapper_CreateReceiver(name, address) else {
+                free(name)
+                free(address)
+                return nil
+            }
+            self.name = name
+            self.address = address
+            self.receiver = receiver
+        }
+
+        deinit {
+            NDIWrapper_DestroyReceiver(receiver)
+            free(name)
+            free(address)
+        }
+
+        var isCancelled: Bool {
+            lock.lock(); defer { lock.unlock() }
+            return cancelled
+        }
+        func cancel() {
+            lock.lock(); defer { lock.unlock() }
+            cancelled = true
+        }
+    }
+    private var connection: Connection?
 
     // Pixel buffer pool for zero-alloc frame receive
     private var pixelBufferPool: CVPixelBufferPool?
@@ -41,102 +74,32 @@ final class NDISource: FrameProvider {
 
     func start() {
         guard !sourceName.isEmpty else { return }
-        // Guard against double-start — without this, calling start() twice
-        // leaks the first receiver + cName/cAddr because the second call
-        // overwrites them before stop() can free them.
         guard !isActive else { return }
-
-        // Copy strings to C heap so they survive the entire NDI session
-        let nameCopy = strdup(sourceName)
-        let addrCopy = ipAddress.isEmpty ? nil : strdup(ipAddress)
-
-        guard let nameCopy = nameCopy else { return }
-
-        let recv = NDIWrapper_CreateReceiver(nameCopy, addrCopy)
-
-        // Keep the C strings alive — store and free on stop()
-        cName = nameCopy
-        cAddr = addrCopy
-
-        receiverLock.lock()
-        receiver = recv
-        receiverLock.unlock()
-
-        guard recv != nil else {
-            free(nameCopy)
-            free(addrCopy)
-            cName = nil
-            cAddr = nil
-            return
-        }
+        guard let connection = Connection(sourceName: sourceName, ipAddress: ipAddress) else { return }
+        self.connection = connection
         isActive = true
-
-        let queue = DispatchQueue(label: "com.wastemix.ndi.receive")
-        receiveQueue = queue
-        queue.async { [weak self] in
-            self?.receiveLoop()
+        DispatchQueue(label: "com.wastemix.ndi.receive").async { [weak self] in
+            while !connection.isCancelled {
+                var frame = NDIVideoFrame()
+                guard NDIWrapper_CaptureVideo(connection.receiver, &frame, 100) else {
+                    if self == nil { return }
+                    continue
+                }
+                defer { NDIWrapper_FreeVideoFrame(connection.receiver, &frame) }
+                guard let self else { return }
+                if let pb = self.createPixelBuffer(from: frame) {
+                    self.lock.lock()
+                    self._latestPixelBuffer = pb
+                    self.lock.unlock()
+                }
+            }
         }
     }
-
-    private var cName: UnsafeMutablePointer<CChar>?
-    private var cAddr: UnsafeMutablePointer<CChar>?
 
     func stop() {
-        guard isActive else { return }
+        connection?.cancel()
+        connection = nil
         isActive = false
-        receiveQueue = nil
-
-        // Wait for the receive loop to actually exit, capped at 200ms so
-        // we don't block UI longer than necessary. The loop signals the
-        // semaphore on its last iteration; if it's already past its
-        // capture call we'll just hit the timeout — which is fine.
-        _ = stoppedSemaphore.wait(timeout: .now() + .milliseconds(200))
-
-        // Destroy receiver under lock
-        receiverLock.lock()
-        let recv = receiver
-        receiver = nil
-        receiverLock.unlock()
-
-        if let recv = recv {
-            NDIWrapper_DestroyReceiver(recv)
-        }
-
-        // Free C string copies
-        if let n = cName { free(n); cName = nil }
-        if let a = cAddr { free(a); cAddr = nil }
-    }
-
-    private func receiveLoop() {
-        while isActive {
-            // Hold receiverLock across the entire capture + free pair.
-            // Without this, stop() could destroy `recv` between our
-            // capture and our free, calling FreeVideoFrame on a dangling
-            // pointer (UAF). The lock makes stop() wait until our current
-            // capture/free is finished before it nukes the receiver.
-            receiverLock.lock()
-            guard let recv = receiver else {
-                receiverLock.unlock()
-                break
-            }
-
-            var frame = NDIVideoFrame()
-            let got = NDIWrapper_CaptureVideo(recv, &frame, 100)
-            if got {
-                if frame.data != nil && frame.width > 0 && frame.height > 0 {
-                    if let pb = createPixelBuffer(from: frame) {
-                        lock.lock()
-                        _latestPixelBuffer = pb
-                        lock.unlock()
-                    }
-                }
-                NDIWrapper_FreeVideoFrame(recv, &frame)
-            }
-            receiverLock.unlock()
-        }
-        // Tell stop() that the loop has fully exited so it can proceed
-        // to destroy the receiver without UI hitch.
-        stoppedSemaphore.signal()
     }
 
     private func ensurePool(width: Int, height: Int) {
@@ -223,8 +186,10 @@ final class NDIDiscovery: NSObject {
     private(set) var sources: [NDIDiscoveredSource] = []
     private var initialized = false
 
-    private let browser = NetServiceBrowser()
-    private var resolving: Set<NetService> = []
+    private var browser = NetServiceBrowser()
+    /// Every service currently on the network. Held so a failed lookup can be
+    /// retried for as long as the service is still announced.
+    private var services: Set<NetService> = []
     /// Resolved sources keyed by service name, so additions/removals
     /// don't produce duplicates if the same service shows up on multiple
     /// interfaces.
@@ -241,16 +206,24 @@ final class NDIDiscovery: NSObject {
     }
 
     func startDiscovery() {
+        browser = NetServiceBrowser()
         browser.delegate = self
         browser.searchForServices(ofType: "_ndi._tcp", inDomain: "local.")
     }
 
     func stopDiscovery() {
         browser.stop()
-        for s in resolving { s.stop() }
-        resolving.removeAll()
+        browser.delegate = nil
+        for s in services { s.delegate = nil; s.stop() }
+        services.removeAll()
         byName.removeAll()
         sources = []
+    }
+
+    /// iOS drops Bonjour browsing while the app is suspended.
+    func restartDiscovery() {
+        stopDiscovery()
+        startDiscovery()
     }
 
     fileprivate func publish() {
@@ -263,7 +236,7 @@ extension NDIDiscovery: NetServiceBrowserDelegate {
                            didFind service: NetService,
                            moreComing: Bool) {
         service.delegate = self
-        resolving.insert(service)
+        services.insert(service)
         service.resolve(withTimeout: 5.0)
     }
 
@@ -271,7 +244,7 @@ extension NDIDiscovery: NetServiceBrowserDelegate {
                            didRemove service: NetService,
                            moreComing: Bool) {
         byName.removeValue(forKey: service.name)
-        resolving.remove(service)
+        services.remove(service)
         if !moreComing { publish() }
     }
 }
@@ -281,18 +254,19 @@ extension NDIDiscovery: NetServiceDelegate {
         // NDI URL format is "host:port" — NDI's recv API accepts either
         // hostnames or IPs. Hostname is more robust if the device's IP
         // changes mid-session.
-        guard let host = sender.hostName else {
-            resolving.remove(sender)
-            return
-        }
+        guard let host = sender.hostName else { return }
         let url = "\(host):\(sender.port)"
         byName[sender.name] = NDIDiscoveredSource(name: sender.name, address: url)
-        resolving.remove(sender)
         publish()
     }
 
     func netService(_ sender: NetService,
                     didNotResolve errorDict: [String: NSNumber]) {
-        resolving.remove(sender)
+        // Usually a slow or busy network. Without a retry the source never
+        // appeared until it was restarted or the app relaunched.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self, self.services.contains(sender) else { return }
+            sender.resolve(withTimeout: 5.0)
+        }
     }
 }

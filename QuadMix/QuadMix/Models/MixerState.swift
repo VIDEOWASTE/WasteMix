@@ -31,6 +31,9 @@ final class MixerState {
     /// Fader levels captured by FADE TO BLACK so RECALL can restore them.
     /// Non-nil means the mixer is deliberately blacked out.
     var preFadeLevels: [Float]? = nil
+    /// True from FADE TO BLACK until something is brought back up. Automation
+    /// (LFOs, audio react) must not move faders while this is set.
+    var isBlackedOut = false
 
     /// Called when the user picks a source for a channel. If nothing is on
     /// program yet (no other channel has a source with its fader up) and the

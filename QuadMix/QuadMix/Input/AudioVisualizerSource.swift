@@ -391,7 +391,7 @@ final class AudioVisualizerSource: FrameProvider {
         // Mid / High, which is what every audio-reactive draw method
         // reads. Clamp to a valid index so a malformed preset can't
         // crash us.
-        activeBand = max(0, min(4, params.reactiveBand))
+        activeBand = max(0, min(EnvelopeBand.allCases.count - 1, params.reactiveBand))
 
         // Update the 5-channel LZX-style envelope system. Each channel
         // pulls a specific frequency band, applies user gain + threshold

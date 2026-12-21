@@ -1,5 +1,16 @@
 import Metal
 import MetalKit
+import QuartzCore
+
+/// Mirrors `SliceUniforms` in ShaderTypes.h.
+struct SliceUniforms {
+    var sourceRect: SIMD4<Float>
+    var blend: SIMD4<Float>
+    var blendGamma: Float
+    var brightness: Float
+    var contrast: Float
+    var padding: Float = 0
+}
 
 /// Renders the program output through the Advanced Output pipeline:
 /// slicing, corner-pin warping, mesh warp, edge blending, masks, and test patterns.
@@ -17,11 +28,11 @@ final class OutputRenderer {
     private var ndiReadbackRing: [MTLTexture] = []
     private var ndiReadbackIndex: Int = 0
 
-    // NDI broadcast resolution — VGA over WiFi is rock solid and still very
-    // usable for VJ projection. 1080p was saturating; 720p was OK; 640×480
-    // gives plenty of headroom.
+    // NDI broadcast resolution — small enough to be rock solid over WiFi and
+    // still usable for VJ projection. 1080p was saturating; 720p was OK. Must
+    // match the program's 16:9 shape: 640×480 made receivers see it squashed.
     private static let ndiBroadcastWidth: Int = 640
-    private static let ndiBroadcastHeight: Int = 480
+    private static let ndiBroadcastHeight: Int = 360
     private var ndiDownscaledTex: MTLTexture?
 
     // Throttle NDI sends to ~30 fps. The engine ticks at 60, but 1080p60 BGRA
@@ -40,27 +51,37 @@ final class OutputRenderer {
     // Cached test pattern sources (avoid recreating per frame)
     private var cachedPatternSources: [TestPatternType: PatternGeneratorSource] = [:]
 
-    // Pre-allocated mesh vertex buffer (avoid per-frame array allocation)
-    private var meshVertexBuffer: MTLBuffer?
-    private var meshVertexBufferSize: Int = 0
+    /// Global NDI output for the raw program feed. Created and torn down on
+    /// the render loop's thread only.
+    private var globalNDI: NDIOutput?
 
-    /// Global NDI output for the raw program feed.
-    /// Mutated from Metal completion handlers (which run on Metal's internal
-    /// threads); `globalNDILock` guards the lazy-init so two simultaneous
-    /// frames can't both see nil and both create a sender.
-    var globalNDI: NDIOutput?
-    private let globalNDILock = NSLock()
+    /// NDI can't rename a live source, so a new name needs a new sender. Wait
+    /// for the text to settle or every keystroke would announce a new source.
+    private var pendingNames: [String: (name: String, since: CFTimeInterval)] = [:]
+    private func needsRename(_ ndi: NDIOutput, to wanted: String, key: String) -> Bool {
+        guard !wanted.isEmpty, wanted != ndi.name else {
+            pendingNames[key] = nil
+            return false
+        }
+        let now = CACurrentMediaTime()
+        guard let pending = pendingNames[key], pending.name == wanted else {
+            pendingNames[key] = (wanted, now)
+            return false
+        }
+        guard now - pending.since > 1.5 else { return false }
+        pendingNames[key] = nil
+        return true
+    }
 
     /// Per-slice source resolution. The slice picks `programTexture` (the mix)
     /// or one of the four channel textures. Caller passes both so the slice
-    /// renderer can route appropriately.
+    /// renderer can route appropriately. Nil when the slice is set to a channel
+    /// that has no picture; it then stays black rather than showing the program.
     func textureForSlice(_ slice: OutputSlice,
                          programTexture: MTLTexture,
-                         channelTextures: [MTLTexture?]) -> MTLTexture {
-        if let i = slice.sourceType.channelIndex,
-           i < channelTextures.count,
-           let tex = channelTextures[i] {
-            return tex
+                         channelTextures: [MTLTexture?]) -> MTLTexture? {
+        if let i = slice.sourceType.channelIndex {
+            return i < channelTextures.count ? channelTextures[i] : nil
         }
         return programTexture
     }
@@ -164,28 +185,24 @@ final class OutputRenderer {
                     blit.endEncoding()
                 }
 
-                commandBuffer.addCompletedHandler { [weak self] _ in
-                    guard let self = self else { return }
-                    // Lazy-init under a lock so two adjacent frames whose
-                    // completion handlers fire on different Metal threads
-                    // can't both create+start the sender.
-                    self.globalNDILock.lock()
-                    if self.globalNDI == nil {
-                        let ndi = NDIOutput(name: config.globalNDIName)
-                        ndi.start()
-                        self.globalNDI = ndi
-                    }
-                    let ndi = self.globalNDI
-                    self.globalNDILock.unlock()
-                    ndi?.sendTexture(readback)
+                // Created here, not in the completion handler: a frame still in
+                // flight when the app paused used to bring the sender back.
+                if let ndi = globalNDI, needsRename(ndi, to: config.globalNDIName, key: "global") {
+                    ndi.stop()
+                    globalNDI = nil
+                }
+                if globalNDI == nil {
+                    let ndi = NDIOutput(name: config.globalNDIName.isEmpty ? "WasteMix Program" : config.globalNDIName)
+                    ndi.start()
+                    globalNDI = ndi
+                }
+                if let ndi = globalNDI {
+                    commandBuffer.addCompletedHandler { _ in ndi.sendTexture(readback) }
                 }
             }
         } else if !config.globalNDIOutput {
-            globalNDILock.lock()
-            let ndi = globalNDI
+            globalNDI?.stop()
             globalNDI = nil
-            globalNDILock.unlock()
-            ndi?.stop()
         }
         // (config.globalNDIOutput && !sendNDI) → just skip this tick, keep sender alive
     }
@@ -195,11 +212,8 @@ final class OutputRenderer {
     }
 
     func shutdown() {
-        globalNDILock.lock()
-        let g = globalNDI
+        globalNDI?.stop()
         globalNDI = nil
-        globalNDILock.unlock()
-        g?.stop()
         for (_, ndi) in ndiOutputs { ndi.stop() }
         ndiOutputs.removeAll()
     }
@@ -260,8 +274,11 @@ final class OutputRenderer {
     }
 
     private func ensureNDIOutput(for screen: OutputScreen) -> NDIOutput {
-        if let ndi = ndiOutputs[screen.id] { return ndi }
-        let ndi = NDIOutput(name: screen.ndiOutputName)
+        if let ndi = ndiOutputs[screen.id] {
+            guard needsRename(ndi, to: screen.ndiOutputName, key: screen.id.uuidString) else { return ndi }
+            ndi.stop()
+        }
+        let ndi = NDIOutput(name: screen.ndiOutputName.isEmpty ? screen.name : screen.ndiOutputName)
         ndi.start()
         ndiOutputs[screen.id] = ndi
         return ndi
@@ -290,7 +307,7 @@ final class OutputRenderer {
 
         // Render each slice from its own picked source.
         for slice in screen.slices where slice.enabled {
-            let srcTex = textureForSlice(slice, programTexture: programTexture, channelTextures: channelTextures)
+            guard let srcTex = textureForSlice(slice, programTexture: programTexture, channelTextures: channelTextures) else { continue }
             renderSlice(slice, programTexture: srcTex, to: target, commandBuffer: commandBuffer)
         }
     }
@@ -306,34 +323,40 @@ final class OutputRenderer {
 
         guard let enc = commandBuffer.makeRenderCommandEncoder(descriptor: desc) else { return }
 
-        enc.setRenderPipelineState(ctx.passthroughPipeline)
+        enc.setRenderPipelineState(ctx.slicePipeline)
         enc.setFragmentTexture(programTexture, index: 0)
+        var uniforms = SliceUniforms(
+            sourceRect: SIMD4(slice.sourceX, slice.sourceY, slice.sourceW, slice.sourceH),
+            blend: SIMD4(slice.blendLeft, slice.blendRight, slice.blendTop, slice.blendBottom),
+            blendGamma: slice.blendGamma,
+            brightness: slice.brightness,
+            contrast: slice.contrast
+        )
+        enc.setFragmentBytes(&uniforms, length: MemoryLayout<SliceUniforms>.stride, index: 0)
+        let targetAspect = Float(target.width) / Float(target.height)
         enc.setViewport(MTLViewport(originX: 0, originY: 0,
                                      width: Double(target.width), height: Double(target.height),
                                      znear: 0, zfar: 1))
 
         // Choose mesh warp (subdivided grid) or corner-pin (single quad)
         if slice.meshWarpEnabled && !slice.meshWarp.nodes.isEmpty {
-            let (vertices, count) = buildMeshWarpVertices(slice)
+            let (vertices, count) = buildMeshWarpVertices(slice, targetAspect: targetAspect)
             let byteLen = vertices.count * MemoryLayout<Float>.size
-            // Use pre-allocated Metal buffer for large mesh data (avoids per-frame malloc)
+            // setVertexBytes is limited to 4 KB. Each dense mesh gets its own
+            // buffer: the GPU reads it later, so sharing one made every slice
+            // draw with the last slice's mesh.
             if byteLen > 4096 {
-                if meshVertexBuffer == nil || meshVertexBufferSize < byteLen {
-                    meshVertexBufferSize = byteLen * 2 // over-allocate for growth
-                    meshVertexBuffer = ctx.device.makeBuffer(length: meshVertexBufferSize, options: .storageModeShared)
+                guard let buf = ctx.device.makeBuffer(bytes: vertices, length: byteLen, options: .storageModeShared) else {
+                    enc.endEncoding()
+                    return
                 }
-                if let buf = meshVertexBuffer {
-                    memcpy(buf.contents(), vertices, byteLen)
-                    enc.setVertexBuffer(buf, offset: 0, index: 0)
-                } else {
-                    enc.setVertexBytes(vertices, length: byteLen, index: 0)
-                }
+                enc.setVertexBuffer(buf, offset: 0, index: 0)
             } else {
                 enc.setVertexBytes(vertices, length: byteLen, index: 0)
             }
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: count)
         } else {
-            let vertices = buildSliceVertices(slice)
+            let vertices = buildSliceVertices(slice, targetAspect: targetAspect)
             enc.setVertexBytes(vertices, length: vertices.count * MemoryLayout<Float>.size, index: 0)
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
         }
@@ -346,7 +369,7 @@ final class OutputRenderer {
     /// Build triangles from the mesh warp grid.
     /// Each cell in the grid becomes 2 triangles.
     /// Node positions are the warped output coords; source UVs come from the original grid positions.
-    private func buildMeshWarpVertices(_ slice: OutputSlice) -> ([Float], Int) {
+    private func buildMeshWarpVertices(_ slice: OutputSlice, targetAspect: Float) -> ([Float], Int) {
         let mesh = slice.meshWarp
         let cols = mesh.cols
         let rows = mesh.rows
@@ -354,7 +377,7 @@ final class OutputRenderer {
 
         guard nodes.count == (cols + 1) * (rows + 1) else {
             // Fallback to corner-pin if mesh is malformed
-            return (buildSliceVertices(slice), 6)
+            return (buildSliceVertices(slice, targetAspect: targetAspect), 6)
         }
 
         var verts: [Float] = []
@@ -391,9 +414,7 @@ final class OutputRenderer {
 
                 // Map warped node position to clip space through the slice's output rect
                 func toClip(_ node: WarpNode) -> (Float, Float) {
-                    let sx = slice.outputX + node.x * slice.outputW
-                    let sy = slice.outputY + node.y * slice.outputH
-                    return (sx * 2.0 - 1.0, 1.0 - sy * 2.0)
+                    clipPos(NormalizedPoint(x: node.x, y: node.y), in: slice, targetAspect: targetAspect)
                 }
 
                 let clipTL = toClip(posTL)
@@ -426,11 +447,11 @@ final class OutputRenderer {
     // MARK: - Corner-Pin Warp (single quad)
 
     /// Build 6 vertices (2 triangles) for a slice with corner-pin warping
-    private func buildSliceVertices(_ slice: OutputSlice) -> [Float] {
-        let tl = clipPos(slice.warpTL, in: slice)
-        let tr = clipPos(slice.warpTR, in: slice)
-        let bl = clipPos(slice.warpBL, in: slice)
-        let br = clipPos(slice.warpBR, in: slice)
+    private func buildSliceVertices(_ slice: OutputSlice, targetAspect: Float) -> [Float] {
+        let tl = clipPos(slice.warpTL, in: slice, targetAspect: targetAspect)
+        let tr = clipPos(slice.warpTR, in: slice, targetAspect: targetAspect)
+        let bl = clipPos(slice.warpBL, in: slice, targetAspect: targetAspect)
+        let br = clipPos(slice.warpBR, in: slice, targetAspect: targetAspect)
 
         let sl = slice.sourceX
         let st = slice.sourceY
@@ -448,9 +469,14 @@ final class OutputRenderer {
         ]
     }
 
-    private func clipPos(_ point: NormalizedPoint, in slice: OutputSlice) -> (Float, Float) {
-        let screenX = slice.outputX + point.x * slice.outputW
-        let screenY = slice.outputY + point.y * slice.outputH
+    /// Slice-relative point → clip space, including the slice's rotation
+    /// (clockwise, about its center, in pixel proportions so it doesn't skew).
+    private func clipPos(_ point: NormalizedPoint, in slice: OutputSlice, targetAspect: Float) -> (Float, Float) {
+        let radians = slice.rotation * .pi / 180
+        let dx = (point.x - 0.5) * slice.outputW * targetAspect
+        let dy = (point.y - 0.5) * slice.outputH
+        let screenX = slice.outputX + slice.outputW * 0.5 + (dx * cos(radians) - dy * sin(radians)) / targetAspect
+        let screenY = slice.outputY + slice.outputH * 0.5 + dx * sin(radians) + dy * cos(radians)
         let clipX = screenX * 2.0 - 1.0
         let clipY = 1.0 - screenY * 2.0
         return (clipX, clipY)
@@ -474,7 +500,9 @@ final class OutputRenderer {
             source = s
         }
         if let pb = source.latestPixelBuffer,
-           let tex = MetalContext.shared.textureConverter.texture(from: pb) {
+           let frame = MetalContext.shared.textureConverter.frame(from: pb) {
+            let tex = frame.texture
+            commandBuffer.addCompletedHandler { _ in withExtendedLifetime(frame) {} }
             let desc = MTLRenderPassDescriptor()
             desc.colorAttachments[0].texture = target
             desc.colorAttachments[0].loadAction = .dontCare

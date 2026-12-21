@@ -21,13 +21,14 @@ final class ChannelRenderer {
     var frameProvider: FrameProvider? {
         didSet {
             if frameProvider == nil {
-                lastSourceTexture = nil
+                lastFrame = nil
                 frozenTexture = nil
             }
         }
     }
 
-    private var lastSourceTexture: MTLTexture?
+    /// Newest frame from the source. Held until a newer one replaces it.
+    private var lastFrame: SourceFrame?
     private var frozenTexture: MTLTexture?
 
     // Dedicated output textures (not pooled — persist across frames)
@@ -60,12 +61,12 @@ final class ChannelRenderer {
 
         // Pull latest frame (unless frozen)
         if !frozen {
-            if let provider = frameProvider, let newTex = provider.latestTexture {
-                lastSourceTexture = newTex
+            if let provider = frameProvider, let newFrame = provider.latestFrame {
+                lastFrame = newFrame
             }
         } else {
             // On first freeze, snapshot current frame
-            if frozenTexture == nil, let src = lastSourceTexture {
+            if frozenTexture == nil, let src = lastFrame?.texture {
                 frozenTexture = copyTexture(src, commandBuffer: commandBuffer)
             }
         }
@@ -75,8 +76,12 @@ final class ChannelRenderer {
             frozenTexture = nil
         }
 
-        guard let srcTex = (frozen ? frozenTexture : lastSourceTexture) ?? lastSourceTexture else {
+        guard let srcTex = (frozen ? frozenTexture : nil) ?? lastFrame?.texture else {
             return nil
+        }
+        // Keep the frame's memory alive until the GPU has finished with it.
+        if let frame = lastFrame {
+            commandBuffer.addCompletedHandler { _ in withExtendedLifetime(frame) {} }
         }
 
         var current = srcTex

@@ -50,10 +50,32 @@ final class MediaPlayerSource: FrameProvider {
             queue: .main
         ) { [weak self] _ in
             guard let self = self, self.isActive else { return }
-            self.player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
+            self.playFromStart()
+        }
+    }
+
+    /// Rewind and play, unless the source was stopped while seeking.
+    private func playFromStart() {
+        player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self, self.isActive else { return }
                 self.player.play()
             }
         }
+    }
+
+    /// Phone video is stored sideways with a "rotate me" note that
+    /// AVPlayerItemVideoOutput ignores. A video composition applies it. Only
+    /// used when needed, since it costs an extra render per frame.
+    @MainActor
+    private func applyRotationIfNeeded() async {
+        guard item.videoComposition == nil,
+              let track = try? await item.asset.loadTracks(withMediaType: .video).first,
+              let transform = try? await track.load(.preferredTransform),
+              !transform.isIdentity,
+              let composition = try? await AVMutableVideoComposition.videoComposition(withPropertiesOf: item.asset)
+        else { return }
+        item.videoComposition = composition
     }
 
     deinit {
@@ -73,10 +95,17 @@ final class MediaPlayerSource: FrameProvider {
         // Always rewind to start so the user sees the clip from the
         // beginning when they assign it (otherwise tapping CH1 a second
         // time would resume from wherever we paused).
-        player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
-            self?.player.play()
-        }
         isActive = true
+        Task { @MainActor [weak self] in
+            await self?.applyRotationIfNeeded()
+            guard let self, self.isActive else { return }
+            self.playFromStart()
+        }
+    }
+
+    /// iOS pauses players in the background and doesn't restart them.
+    func resumeIfNeeded() {
+        if isActive && player.rate == 0 { player.play() }
     }
 
     func stop() {

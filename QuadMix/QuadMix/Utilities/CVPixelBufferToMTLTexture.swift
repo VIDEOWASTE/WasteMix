@@ -1,6 +1,21 @@
 import Metal
 import CoreVideo
 
+/// A GPU texture plus the Core Video objects that own its memory. The GPU only
+/// sees the texture; if the others are released early the camera/decoder can
+/// refill that memory while it's still being drawn, which shows as tearing.
+final class SourceFrame {
+    let texture: MTLTexture
+    private let cvTexture: CVMetalTexture
+    private let pixelBuffer: CVPixelBuffer
+
+    init(texture: MTLTexture, cvTexture: CVMetalTexture, pixelBuffer: CVPixelBuffer) {
+        self.texture = texture
+        self.cvTexture = cvTexture
+        self.pixelBuffer = pixelBuffer
+    }
+}
+
 final class TextureConverter {
     private var textureCache: CVMetalTextureCache?
 
@@ -10,7 +25,7 @@ final class TextureConverter {
         self.textureCache = cache
     }
 
-    func texture(from pixelBuffer: CVPixelBuffer) -> MTLTexture? {
+    func frame(from pixelBuffer: CVPixelBuffer) -> SourceFrame? {
         guard let cache = textureCache else { return nil }
 
         let width = CVPixelBufferGetWidth(pixelBuffer)
@@ -22,8 +37,9 @@ final class TextureConverter {
             .bgra8Unorm, width, height, 0, &cvTexture
         )
 
-        guard status == kCVReturnSuccess, let cvTex = cvTexture else { return nil }
-        return CVMetalTextureGetTexture(cvTex)
+        guard status == kCVReturnSuccess, let cvTex = cvTexture,
+              let texture = CVMetalTextureGetTexture(cvTex) else { return nil }
+        return SourceFrame(texture: texture, cvTexture: cvTex, pixelBuffer: pixelBuffer)
     }
 
     func flush() {

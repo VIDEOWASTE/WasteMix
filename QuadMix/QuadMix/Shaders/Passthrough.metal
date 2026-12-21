@@ -40,6 +40,28 @@ fragment float4 fragment_solid_color(VertexOut in [[stage_in]],
     return color;
 }
 
+// 0 at the slice's edge up to 1 at `width` in from it.
+inline float edgeRamp(float distance, float width) {
+    return width > 0.0 ? saturate(distance / width) : 1.0;
+}
+
+// One Advanced Output slice. Soft edges fade via alpha, so a slice fades to
+// black on its own and cross-fades where it overlaps another slice. The ramp is
+// linear in light: with the gamma matched to the projector, two overlapping
+// edges add up to an even picture.
+fragment float4 fragment_slice(VertexOut in [[stage_in]],
+                               texture2d<float> tex [[texture(0)]],
+                               constant SliceUniforms &u [[buffer(0)]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float3 rgb = tex.sample(s, in.texCoord).rgb;
+    rgb = saturate((rgb + u.brightness - 0.5) * u.contrast + 0.5);
+
+    float2 p = (in.texCoord - u.sourceRect.xy) / max(u.sourceRect.zw, float2(1e-5));
+    float ramp = edgeRamp(p.x, u.blend.x) * edgeRamp(1.0 - p.x, u.blend.y)
+               * edgeRamp(p.y, u.blend.z) * edgeRamp(1.0 - p.y, u.blend.w);
+    return float4(rgb, pow(ramp, 1.0 / max(u.blendGamma, 0.1)));
+}
+
 // Source-framing transform: rotates the source by 0/90/180/270° and either
 // letterboxes (fit) or edge-crops (fill) it onto the target canvas. Inverse
 // mapping — for every output pixel we compute the source UV, sampling black

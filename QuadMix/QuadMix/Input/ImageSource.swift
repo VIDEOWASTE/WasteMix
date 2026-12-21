@@ -1,17 +1,29 @@
 import CoreVideo
 import Metal
 import UIKit
+import ImageIO
 
 final class ImageSource: FrameProvider {
     private var pixelBuffer: CVPixelBuffer?
     private(set) var isActive = false
 
     init(image: UIImage) {
-        self.pixelBuffer = createPixelBuffer(from: image)
+        if let cgImage = image.cgImage {
+            self.pixelBuffer = createPixelBuffer(from: cgImage)
+        }
     }
 
     init(url: URL) {
-        if let image = UIImage(contentsOfFile: url.path) {
+        // Decode through ImageIO: it applies the photo's EXIF rotation (iPhone
+        // portraits came in sideways) and caps the size. A 48 MP photo is
+        // about 190 MB decoded, for a 1080p program.
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 4096,
+        ]
+        if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+           let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
             self.pixelBuffer = createPixelBuffer(from: image)
         }
     }
@@ -28,9 +40,7 @@ final class ImageSource: FrameProvider {
     func start() { isActive = true }
     func stop() { isActive = false }
 
-    private func createPixelBuffer(from image: UIImage) -> CVPixelBuffer? {
-        guard let cgImage = image.cgImage else { return nil }
-
+    private func createPixelBuffer(from cgImage: CGImage) -> CVPixelBuffer? {
         let width = cgImage.width
         let height = cgImage.height
 
@@ -56,6 +66,8 @@ final class ImageSource: FrameProvider {
             bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
         ) else { return nil }
 
+        // The buffer isn't zeroed; clear it or transparent PNGs show garbage.
+        context.clear(CGRect(x: 0, y: 0, width: width, height: height))
         context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
         return pixelBuffer
     }

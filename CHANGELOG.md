@@ -8,8 +8,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Changed
+- The program NDI feed is 640×360 (16:9) instead of a squashed 640×480.
+- A slice assigned to an empty channel is black.
+- FRAMING Reset returns to Fill, the actual default.
+
 ### Fixed
 - **Advanced Output with an external display** — tapping Advanced Output did nothing while an HDMI/USB-C display was connected (iPadOS adds a scene for the display, which the button mistook for an already-open Advanced Output window). The window is now tracked by its own scene session and brought forward or opened correctly.
+- **Wipes ran backwards** — nine of the ten wipes showed the channel at fader 0 and hid it at 100. All now reveal from 0 to 100, work in both directions, respect blend mode, key and PIP, and linear and diagonal wipes travel the way their arrow points.
+- **Transitions** — GO, Cut and loading a preset no longer fight a transition that is already running.
+- **Fade to Black** — LFOs and audio react no longer bring faders back up during a blackout, and pressing it twice no longer loses the levels Recall restores.
+- **Recording** — going to the background finishes the clip instead of losing it, back-to-back recordings no longer interfere, and a failed recording shows an alert.
+- **Presets** — one unreadable preset no longer wipes the whole list (the original file is backed up), deleting several at once removes the right ones, and the crossfader handle is restored.
+- **Slice soft edge, gamma, rotation, brightness and contrast** now affect the output. Two dense mesh slices no longer share one mesh.
+- **Advanced Output panel** — contrast and soft-edge values were squeezed off the side of the panel.
+- **Photos and video** — sideways photos and portrait videos show upright, large videos are copied as files instead of loaded into memory, and failed imports show an alert.
+- **Cameras** — clearing a built-in camera no longer stops a capture card, and replugged devices reconnect.
+- **Audio** — the mic recovers after interruptions and route changes, and Sub Bass reacts to low frequencies.
+- **NDI** — changing or clearing an NDI input no longer freezes the interface, and discovery recovers after the app has been in the background.
+- **Interruptions** — Control Center, notifications and the app switcher no longer pause the output.
 
 ---
 
